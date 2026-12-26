@@ -1,4 +1,6 @@
-# 内置壁纸
+# 默认壁纸
+
+发布包将静态图片放在 `Wallpapers/Default/images`，将动态视频和封面放在 `Wallpapers/Default/videos`。删除后刷新即可，重启不会自动补回。需要恢复时可从便携包提取原文件。
 
 ## 柠柠 · 星光花嫁 4K
 

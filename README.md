@@ -6,14 +6,14 @@
 
 **让壁纸、组件和常用应用共用一张桌面。**
 
-用 StarDesk 在 Windows 桌面上循环播放本地视频，随手查看便签、日历和分好类的应用。无需安装 Wallpaper Engine。
+在 Windows 和 macOS 上播放本地动态壁纸，把便签、日历和常用应用放到桌面。
 
 [![最新正式版](https://img.shields.io/github/v/release/65658dsf/StarDeskTop?style=flat-square&color=7974dc&label=Release)](https://github.com/65658dsf/StarDeskTop/releases/latest)
 [![下载量](https://img.shields.io/github/downloads/65658dsf/StarDeskTop/total?style=flat-square&color=508bcc&label=Downloads&cacheSeconds=1800)](https://github.com/65658dsf/StarDeskTop/releases)
 [![发布构建](https://img.shields.io/github/actions/workflow/status/65658dsf/StarDeskTop/release.yml?style=flat-square&color=3f9984&label=Build)](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)
 [![Stars](https://img.shields.io/github/stars/65658dsf/StarDeskTop?style=flat-square&color=d09845&label=Stars)](https://github.com/65658dsf/StarDeskTop/stargazers)
 
-[**📥 下载 Windows 版**](https://github.com/65658dsf/StarDeskTop/releases/latest) · [**📖 使用指南**](docs/usage.md) · [**💬 反馈**](https://github.com/65658dsf/StarDeskTop/issues)
+[**📥 下载客户端**](https://github.com/65658dsf/StarDeskTop/releases/latest) · [**☁️ 大陆镜像**](https://oss.xzncraft.cn/xzn/StarDesktop) · [**📖 使用指南**](docs/usage.md) · [**💬 反馈**](https://github.com/65658dsf/StarDeskTop/issues)
 
 开发者 **[NingMeng123](https://github.com/65658dsf)**
 
@@ -23,14 +23,14 @@
 
 | 功能 | 你可以做什么 |
 | --- | --- |
-| 🍋 内置壁纸 | 在「动态」中预览 4K 壁纸「柠柠 · 星光花嫁」，也可以从五张静态壁纸中挑选一张。 |
+| 🍋 默认壁纸 | 预览「柠柠 · 星光花嫁 4K」或五张静态壁纸。素材单独放在 `Wallpapers/Default`，可以按需删除。 |
 | 🌌 独立播放器 | 导入本地视频、动图或图片，也能直接播放 Wallpaper Engine 视频项目。 |
-| 🧩 可选扩展 | 读取已运行的 Wallpaper Engine 和本地创意工坊项目，使用它打开场景或网页壁纸。 |
-| 🫧 液态玻璃 | 管理窗口和桌面组件共用壁纸取色、柔光高光和边缘折射。移动鼠标即可看到高光变化。 |
-| 🕒 桌面组件 | 添加时钟、日历、便签和多个图标分组。卡片能拖动、缩放和收起，重新打开时保留布局。 |
-| 📊 系统状态 | 查看 CPU、内存、各个盘符的容量和实时网速。磁盘较多时可用箭头或滚轮翻页。 |
-| 🧱 自定义卡片 | 从组件库挑选监控项、时钟、日历、便签或图标分组，拖动排版。可以和「系统状态」同时使用。 |
-| 🗂️ 图标整理 | Word、Excel、PowerPoint 和对应的办公文件归入「办公学习」。可以按应用或文件筛选，快捷方式按目标归类。 |
+| 🧩 Windows 扩展 | 读取已运行的 Wallpaper Engine 和本地创意工坊项目，使用它打开场景或网页壁纸。 |
+| 🫧 玻璃界面 | Windows 使用原生图形渲染和边缘折射，Mac 使用系统半透明材质。 |
+| 🕒 桌面组件 | 添加时钟、日历、便签和多个图标分组。卡片可以拖动和缩放，重新打开时保留布局。 |
+| 📊 系统状态 | 查看内存和磁盘用量。Windows 还可查看 CPU 与实时网速。 |
+| 🧱 Windows 自定义卡片 | 从组件库挑选监控项、时钟、日历、便签或图标分组，拖动排版。可以和「系统状态」同时使用。 |
+| 🗂️ 图标整理 | Word、Excel、PowerPoint 和对应的办公文件归入「办公学习」。在 Windows 上还可以按应用或文件筛选。 |
 | 📌 手动添加 | 新建自己的分组，添加程序、快捷方式、文档或文件夹，直接在桌面组件中打开。 |
 | 📥 软件更新 | 从设置中检查正式版、下载并校验更新包。可按网络地区选择 OpenList 或 GitHub，也可手动指定。 |
 
@@ -40,15 +40,22 @@
 
 ## 🚀 快速开始
 
-1. **下载并打开**。在[最新正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载文件名以 `windows-x64.zip` 结尾的便携包，完整解压到可写目录。双击 `StarDesk.exe`，让 `StarDeskEngine.exe` 和它留在同一文件夹。
-2. **选择壁纸**。在「壁纸库」点一张缩略图，也可以点「导入壁纸」选择自己的文件。确认预览后点「应用到桌面」。
-3. **布置桌面**。在「桌面组件」中点「添加分组」，可以同时打开办公学习、开发工具和游戏等分组。拖动标题栏移动卡片，拖动边缘或角落调整大小。
+1. **选一个包**。从[最新正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)或[大陆镜像](https://oss.xzncraft.cn/xzn/StarDesktop)下载符合下表的文件。安装包双击运行，便携版先完整解压到可写文件夹。
+2. **应用壁纸**。打开 StarDesk，在「壁纸库」选择一张壁纸或导入自己的文件，预览后点「应用到桌面」。
+3. **布置桌面**。在「桌面组件」打开时钟或便签，在「图标整理」里把常用分组放到桌面。
 
-> 开启图标分组后，Windows 桌面图标默认隐藏。在「设置 → 隐藏桌面图标」中选「显示」即可同时保留两者。
+| 设备 | 安装包文件名结尾 | 便携包文件名结尾 |
+| --- | --- | --- |
+| Windows x64 | `windows-x64-setup.exe` | `windows-x64.zip` |
+| Mac 搭载 Apple 芯片 | `macos-arm64.pkg` | `macos-universal.zip` |
+| Mac 搭载 Intel 处理器 | `macos-x64.pkg` | `macos-universal.zip` |
+| Mac 通用版 | `macos-universal.pkg` | `macos-universal.zip` |
 
-> 已经在使用 StarDesk 1.0.0 或更新版本？打开「设置 → [软件更新](docs/updates.png)」就能检查和下载新版本。更换程序前请先从托盘退出，并保留原来的 `Wallpapers` 文件夹。
+> Mac 需要 macOS 13 或更高版本。三种安装包共用一份通用便携版。当前 Mac 版未使用 Apple Developer ID 签名和公证，系统可能拦截首次打开。请先核对下载来源和 SHA-256。
 
-> 当前版本面向主显示器。建议从 H.264 编码的 MP4 开始。网页和场景包需要运行中的 Wallpaper Engine，可在「设置」中关闭扩展。
+> 保留程序旁的 `Wallpapers` 目录。删除默认素材后刷新壁纸库即可，重启不会补回。升级便携版时只替换程序就能保留这一选择。Windows 还需一起替换 `StarDeskEngine.exe`。
+
+> Windows 启用图标分组后默认隐藏原桌面图标，可在设置中更改。Mac 保留访达图标。Windows 可用 Wallpaper Engine 扩展打开场景和网页项目，两端播放本地图片和视频都无需安装该扩展。
 
 ## 📚 更多文档
 
@@ -58,9 +65,9 @@
 
 ## 🛠️ 本地开发
 
-需要 Windows x64、Rust 稳定版 MSVC 工具链、Visual Studio 的「使用 C++ 的桌面开发」、Windows SDK（含 `rc.exe` 和 `fxc.exe`）以及 Windows 媒体组件。管理界面使用 Win32、Direct3D 11、Direct2D 和 DirectWrite。独立播放器与管理程序一同编译。
+**Windows** 需要 x64 系统、Rust 稳定版 MSVC 工具链、Visual Studio 的「使用 C++ 的桌面开发」、Windows SDK（含 `rc.exe` 和 `fxc.exe`）以及 Windows 媒体组件。管理界面使用 Win32、Direct3D 11、Direct2D 和 DirectWrite。独立播放器与管理程序一同编译。
 
-在项目根目录打开 PowerShell。
+在项目根目录打开 PowerShell。构建安装包需要 Inno Setup 6.3 或更新版本，只构建便携包可给打包命令加 `-PortableOnly`。
 
 ```powershell
 cargo fetch --locked
@@ -76,7 +83,7 @@ cargo build --release --locked --bins
 .\scripts\package.ps1
 ```
 
-打包脚本将便携包、`latest.json` 和校验文件写入 `dist`。发布新版本和配置大陆镜像见[发布指南](docs/release.md)。
+Windows 打包脚本把 ZIP 和安装 EXE 写入 `dist`。
 
 下列实机测试需要可交互的 Windows 桌面。测试使用独立配置，临时显示更新窗口、卡片编辑器、壁纸和组件，结束后会撤下临时窗口。
 
@@ -87,6 +94,18 @@ cargo test --release --locked builtin_video_roundtrip -- --ignored --nocapture -
 cargo test --release --locked board_roundtrip -- --ignored --nocapture --test-threads=1
 cargo test --release --locked desktop_roundtrip -- --ignored --nocapture --test-threads=1
 ```
+
+**macOS** 需要 Xcode、Rust 稳定版和 Python 3。AppKit、SwiftUI 和 AVFoundation 负责界面与播放，Rust 负责壁纸目录、MPKG 解析和图标分类。
+
+```bash
+rustup target add aarch64-apple-darwin x86_64-apple-darwin
+cargo test --locked --lib
+bash scripts/package-macos.sh
+ditto -x -k dist/StarDesk-*-macos-universal.zip target/preview
+open target/preview/StarDesk.app
+```
+
+两个平台的包都放在 `dist`。GitHub Actions 收齐六个包后统一生成校验文件和更新清单。发布版本和配置大陆镜像见[发布指南](docs/release.md)。
 
 ## ⭐ Star History
 

@@ -77,7 +77,7 @@ for kind in arm64 x64 universal; do
   <title>StarDesk $version</title>
   <options customize="never" hostArchitectures="$hosts"/>
   <domains enable_anywhere="false" enable_currentUserHome="true" enable_localSystem="false"/>
-  <allowed-os-versions><os-version min="13.0"/></allowed-os-versions>
+  <volume-check><allowed-os-versions><os-version min="13.0"/></allowed-os-versions></volume-check>
   <choices-outline><line choice="main"/></choices-outline>
   <choice id="main" visible="false"><pkg-ref id="cn.xzncraft.StarDesk.pkg"/></choice>
   <pkg-ref id="cn.xzncraft.StarDesk.pkg" version="$version">application.pkg</pkg-ref>

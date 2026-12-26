@@ -124,7 +124,7 @@ final class Desk: ObservableObject {
             let result = await Task.detached(priority: .userInitiated) { () -> (String?, Int) in
                 var last: String?, failed = 0
                 for url in urls {
-                    do { last = try Library.copyMedia(url, to: folder) }
+                    do { last = try await Library.copyMedia(url, to: folder) }
                     catch { failed += 1 }
                 }
                 return (last, failed)

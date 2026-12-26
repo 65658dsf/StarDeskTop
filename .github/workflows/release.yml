@@ -82,6 +82,8 @@ jobs:
           cargo test --lib --locked
       - name: Build, inspect and test Mac packages
         run: bash scripts/package-macos.sh
+      - name: Install universal package and test UI and playback processes
+        run: bash scripts/test-macos.sh
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: stardesk-macos

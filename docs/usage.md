@@ -1,10 +1,31 @@
 # StarDesk 使用指南
 
-完整解压便携包，把 `StarDesk.exe` 和 `StarDeskEngine.exe` 放在同一目录。只需双击 `StarDesk.exe`。应用本地壁纸时，程序会自动启动独立播放器。点击关闭按钮默认收起到系统托盘。左键点击托盘图标可重新打开，右键可隐藏组件或退出程序。
+## 下载安装
+
+在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)或 [OpenList 大陆镜像](https://oss.xzncraft.cn/xzn/StarDesktop)中找最新版本。每台电脑只需要下载一个包。
+
+| 系统 | 安装版 | 便携版 |
+| --- | --- | --- |
+| Windows x64 | `windows-x64-setup.exe` | `windows-x64.zip` |
+| macOS 13 及以上 | Apple 芯片选 `macos-arm64.pkg`，Intel 选 `macos-x64.pkg`，两者通用选 `macos-universal.pkg` | `macos-universal.zip` |
+
+**管理默认素材**。程序旁的 `Wallpapers/Default/images` 存放五张图片，`Wallpapers/Default/videos` 存放 MP4 和同名封面。删除不需要的素材后，刷新壁纸库或重启，程序不会补回。需要恢复时从同版本 ZIP 中提取对应文件。请保留 `Wallpapers` 下的个人导入内容。
+
+### macOS
+
+1. **启动**。PKG 安装到个人主目录下的 `Applications/StarDesk`。使用 ZIP 时请保留解压后的完整文件夹，打开其中的 `StarDesk.app`。如果系统隔离启动导致默认壁纸为空，请在「设置 → 选择壁纸目录」里指定同级 `Wallpapers`。
+2. **选择壁纸**。可导入图片、GIF、系统支持的 MP4、MOV、M4V、视频型 MPKG 或指向本地媒体的 `project.json`。应用后在各显示器独立于管理窗口播放。关闭窗口后仍可从菜单栏的星光图标管理，点「恢复原桌面」可撤下壁纸。
+3. **布置桌面**。「桌面组件」提供时钟、日历、便签和内存、磁盘状态。「图标整理」需要桌面目录的读取权限，右键可以调整分组。打开分组开关即可把它放到桌面，访达原图标会保留。
+
+导入副本保存在 `Wallpapers/Imports`。程序目录不可写时使用 `~/Library/Application Support/StarDesk/Wallpapers/Imports`。在设置中可选择下载匹配处理器的安装包或通用 ZIP。安装 PKG 会重新放入默认媒体，想保留已删素材的状态可以从通用 ZIP 中只更新 `StarDesk.app`。当前 Mac 发行包没有 Apple Developer ID 签名或公证，macOS 可能阻止打开。
+
+### Windows
+
+运行安装包会在当前用户下安装。也可以完整解压便携包，把 `StarDesk.exe` 和 `StarDeskEngine.exe` 放在同一目录。只需双击 `StarDesk.exe`。应用本地壁纸时，程序会自动启动独立播放器。点击关闭按钮默认收起到系统托盘。左键点击托盘图标可重新打开，右键可隐藏组件或退出程序。
 
 ## 软件更新
 
-打开「设置」，点击右上角的「软件更新」。默认启动约 12 秒后检查一次，持续运行时每隔 24 小时再检查。可关闭「自动检查更新」，需要时点「检查更新」。发现新版本时，左侧「设置」会出现提示圆点。
+以下为 Windows 版操作说明。打开「设置」，点击右上角的「软件更新」。默认启动约 12 秒后检查一次，持续运行时每隔 24 小时再检查。可关闭「自动检查更新」，需要时点「检查更新」。发现新版本时，左侧「设置」会出现提示圆点。
 
 | 下载线路 | 何时使用 |
 | --- | --- |
@@ -16,7 +37,7 @@
 
 1. **下载更新**。点击「下载更新」后可以关闭更新窗口，下载会在后台继续。要中止下载，重新打开窗口并点击「取消」。
 2. **找到更新包**。文件大小和 SHA-256 校验通过后，点「打开文件位置」。更新包保存在 `%LOCALAPPDATA%\StarDesk\Updates`。
-3. **替换程序**。右键托盘图标退出 StarDesk，将压缩包完整解压到原程序目录并覆盖同名文件。保留原来的 `Wallpapers` 目录，再启动 `StarDesk.exe`。
+3. **替换程序**。右键托盘图标退出 StarDesk，安装版可直接运行下载的安装程序。便携版请替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原来的 `Wallpapers` 目录。从 1.0.0 首次升级时，请一并复制压缩包中的 `Wallpapers/Default`。
 
 > 便携版不会自行安装或执行下载的文件。若提示校验失败，请切换线路重新下载。
 

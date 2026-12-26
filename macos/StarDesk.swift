@@ -46,7 +46,18 @@ final class Manager: NSObject, NSApplicationDelegate {
         main.center()
         main.setFrameAutosaveName("StarDesk-Window")
         show()
-        desk.start()
+        if CommandLine.arguments.contains("--ui-test") {
+            Task {
+                for page in Page.allCases {
+                    desk.page = page
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    precondition(main.isVisible && main.contentView!.bounds.width > 500)
+                    main.displayIfNeeded()
+                }
+                print("Rendered all five navigation pages")
+                NSApp.terminate(nil)
+            }
+        } else { desk.start() }
     }
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         show()
@@ -57,12 +68,15 @@ final class Manager: NSObject, NSApplicationDelegate {
 
 @main
 enum StarDesk {
-    @MainActor static func main() throws {
+    @MainActor static func main() async throws {
         let args = CommandLine.arguments
         if args.contains("--self-test") {
-            try Library.selfTest()
+            try await Library.selfTest()
             return
         }
+        launch(args)
+    }
+    @MainActor static func launch(_ args: [String]) {
         let app = NSApplication.shared
         let delegate: NSApplicationDelegate
         if args.count == 4 && args[1] == "--desktop" {

@@ -24,8 +24,8 @@ private struct Picture: View {
         }
         .task(id: wall.path) {
             let item = wall, limit = size
-            let bitmap = await Task.detached { Library.image(item, maxPixels: limit) }.value
-            if !Task.isCancelled { image = bitmap }
+            let bitmap = await Library.image(item, maxPixels: limit)
+            if !Task.isCancelled { image = bitmap.map { NSImage(cgImage: $0, size: .zero) } }
         }
     }
 }

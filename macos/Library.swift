@@ -56,7 +56,7 @@ enum Library {
 
     struct Record: Codable { let title, ext: String }
     enum Problem: Error { case unsupported }
-    static func copyMedia(_ input: URL, to folder: URL) throws -> String {
+    static func copyMedia(_ input: URL, to folder: URL) async throws -> String {
         var source = input
         var title = input.deletingPathExtension().lastPathComponent
         if input.lastPathComponent.lowercased() == "project.json" {
@@ -82,7 +82,7 @@ enum Library {
             }
             let url = dir.appendingPathComponent("video." + ext)
             if videos.contains(ext) {
-                guard AVURLAsset(url: url).isPlayable else { throw Problem.unsupported }
+                guard try await AVURLAsset(url: url).load(.isPlayable) else { throw Problem.unsupported }
             } else if CGImageSourceCreateWithURL(url as CFURL, nil) == nil { throw Problem.unsupported }
             try JSONEncoder().encode(Record(title: title, ext: ext)).write(to: dir.appendingPathComponent("media.json"), options: .atomic)
             return "import-" + dir.lastPathComponent
@@ -93,12 +93,12 @@ enum Library {
         }
     }
 
-    static let cache: NSCache<NSString, NSImage> = {
-        let cache = NSCache<NSString, NSImage>()
+    static let cache: NSCache<NSString, CGImage> = {
+        let cache = NSCache<NSString, CGImage>()
         cache.totalCostLimit = 32 * 1024 * 1024
         return cache
     }()
-    static func image(_ item: Wall, maxPixels: Int) -> NSImage? {
+    static func image(_ item: Wall, maxPixels: Int) async -> CGImage? {
         let key = "\(item.path)-\(maxPixels)" as NSString
         if let hit = cache.object(forKey: key) { return hit }
         let cg: CGImage?
@@ -106,7 +106,7 @@ enum Library {
             let generator = AVAssetImageGenerator(asset: AVURLAsset(url: item.url))
             generator.appliesPreferredTrackTransform = true
             generator.maximumSize = CGSize(width: maxPixels, height: maxPixels)
-            cg = try? generator.copyCGImage(at: .zero, actualTime: nil)
+            cg = try? await generator.image(at: .zero).image
         } else {
             let path = item.preview ?? item.path
             guard let data = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
@@ -119,24 +119,29 @@ enum Library {
             cg = CGImageSourceCreateThumbnailAtIndex(data, 0, options as CFDictionary)
         }
         guard let cg else { return nil }
-        let result = NSImage(cgImage: cg, size: .zero)
-        cache.setObject(result, forKey: key, cost: cg.bytesPerRow * cg.height)
-        return result
+        cache.setObject(cg, forKey: key, cost: cg.bytesPerRow * cg.height)
+        return cg
     }
 
-    static func selfTest() throws {
+    static func selfTest() async throws {
         let walls = defaults(adjacent)
         precondition(walls.count == 6 && walls.filter(\.video).count == 1)
         for wall in walls {
-            precondition(image(wall, maxPixels: 320) != nil)
-            if wall.video { precondition(AVURLAsset(url: wall.url).isPlayable) }
+            let bitmap = await image(wall, maxPixels: 320)
+            precondition(bitmap != nil)
+            if wall.video {
+                let playable = try await AVURLAsset(url: wall.url).load(.isPlayable)
+                precondition(playable)
+                let thumb = try await AVAssetImageGenerator(asset: AVURLAsset(url: wall.url)).image(at: .zero)
+                precondition(thumb.image.width >= 3840)
+            }
         }
         precondition(owned(sd_category("/Applications/Xcode.app")) == "开发工具")
         precondition(owned(sd_category("report.xlsx")) == "办公学习")
         let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? fm.removeItem(at: folder) }
         let still = walls.first { !$0.video }!
-        let id = try copyMedia(still.url, to: folder)
+        let id = try await copyMedia(still.url, to: folder)
         precondition(id.hasPrefix("import-") && defaults(folder).isEmpty)
         precondition(!fm.fileExists(atPath: folder.appendingPathComponent("Default").path))
         print("StarDesk \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "") – checked Rust bridge, video, images, import and groups")

@@ -1,4 +1,4 @@
-StarDesk 0.1.0 – third-party Rust dependency notices
+StarDesk – third-party Rust dependency notices
 
 The licenses and copyright notices below cover the dependencies recorded in Cargo.lock.
 Lucide SVG icons are covered by the separate Lucide-LICENSE.txt file.

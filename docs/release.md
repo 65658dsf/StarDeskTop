@@ -11,7 +11,12 @@ git tag -a "v$version" -m "StarDesk $version"
 git push origin "v$version"
 ```
 
-[Release 工作流](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)只在推送 `v主版本.次版本.修订号` 标签时构建。它会核对版本号，运行格式检查、Clippy 和测试，再编译两个 Windows x64 程序，发布便携 ZIP、`SHA256SUMS.txt` 和 `latest.json`。如果没有对应的更新说明，GitHub 会生成发布说明。
+[Release 工作流](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)在推送正式版标签时并行构建 Windows x64 和 macOS。要先试跑，选择 **Run workflow** 并勾选 **Build and verify all packages without publishing**。试跑会生成 Actions 构件，不会写入 Release 或 OpenList。
+
+- **Windows** 运行 Rust 检查和测试，生成便携 ZIP 与安装 EXE。在隔离的构建机上静默安装、比对文件、模拟用户删除默认素材后升级，最后检查卸载会保留个人文件。
+- **macOS** 分别编译 arm64 和 x86_64，合并通用程序。构建三个 PKG 和一个通用 ZIP，检查架构、应用本地签名和安装内容，运行程序自检。发布包未使用 Developer ID 签名或公证。
+- **发布** 使用 Python 3.11 或更高版本运行 `scripts/release.py`，逐份检查 ZIP 内容和媒体文件，生成 `SHA256SUMS.txt` 与 `latest.json`。清单顶层保留 Windows 便携版字段，`packages` 包含全部六个包。发布说明来自 `docs/releases/版本号.md`。
+- **素材清单** 存放在 `scripts/media.txt`，对应 `ui/` 目录中的文件。增删默认壁纸时请同步修改 `src/lib.rs` 和 Mac 自检数量。两个平台均从空目录打包，勿把本地 `dist` 整个目录上传。
 
 ## 配置 OpenList 镜像
 
@@ -23,6 +28,6 @@ git push origin "v$version"
 
 ## 补传或手动维护
 
-没有配置密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。
+没有配置密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**，保留试跑选项未勾选。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。
 
-手动维护时，将发布页的 ZIP 原样上传到上述目录，再上传 `SHA256SUMS.txt`，最后覆盖 `latest.json`。不要修改 ZIP 的名称或重新压缩。使用 StarDesk 的「设置 → 软件更新 → 中国大陆 → 检查更新」验证镜像。
+手动维护时，将发布页的两份 ZIP、一个安装 EXE 和三份 PKG 原样上传到上述目录，再上传 `SHA256SUMS.txt`，最后覆盖 `latest.json`。请保留所有包的原始文件名和内容。使用 StarDesk 的「设置 → 软件更新 → 中国大陆 → 检查更新」验证镜像。
