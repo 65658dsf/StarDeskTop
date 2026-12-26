@@ -1,0 +1,99 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*.*.*']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: stardesk-stable
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and publish Windows x64
+    if: github.event_name == 'push'
+    runs-on: windows-latest
+    timeout-minutes: 35
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up stable Rust
+        shell: pwsh
+        run: |
+          rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
+          if ($LASTEXITCODE) { throw 'Rust installation failed' }
+          rustup default stable
+      - name: Check release version
+        shell: pwsh
+        run: |
+          $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
+          $version = $metadata.packages[0].version
+          if ($version -cnotmatch '^\d+\.\d+\.\d+$' -or "v$version" -cne $env:GITHUB_REF_NAME) {
+            throw 'The stable release tag must match Cargo.toml'
+          }
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked --all-targets -- -D warnings
+      - run: cargo test --locked
+      - name: Build portable package and update manifest
+        shell: pwsh
+        run: ./scripts/package.ps1
+      - name: Publish stable release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          $manifest = Get-Content dist/latest.json -Raw | ConvertFrom-Json
+          $zip = Join-Path dist $manifest.filename
+          $notes = "docs/releases/$($manifest.version).md"
+          $options = if (Test-Path -LiteralPath $notes) { @('--notes-file', $notes) } else { @('--generate-notes') }
+          gh release create $env:GITHUB_REF_NAME $zip dist/latest.json dist/SHA256SUMS.txt --verify-tag --latest --title "StarDesk $($manifest.version) 正式版" @options
+
+  mirror:
+    name: Sync latest stable release to OpenList
+    needs: release
+    if: >-
+      !cancelled() && github.repository == '65658dsf/StarDeskTop' &&
+      (needs.release.result == 'success' ||
+      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Check mirror configuration
+        id: config
+        env:
+          CONFIGURED: ${{ (secrets.OPENLIST_USERNAME != '' && secrets.OPENLIST_PASSWORD != '') || secrets.OPENLIST_TOKEN != '' }}
+        shell: pwsh
+        run: |
+          if ($env:CONFIGURED -eq 'true') {
+            'enabled=true' >> $env:GITHUB_OUTPUT
+          } else {
+            '::notice::OpenList credentials are missing. Configure Actions secrets, then use Run workflow on main to sync the latest release.'
+            'OpenList 未配置，已跳过同步。添加发布账号后，在 main 分支手动运行 Release 即可补传。' >> $env:GITHUB_STEP_SUMMARY
+          }
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: steps.config.outputs.enabled == 'true'
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+      - name: Download published release assets
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: pwsh
+        run: |
+          gh release download -D dist -p latest.json -p SHA256SUMS.txt -p 'StarDesk-*-windows-x64.zip'
+      - name: Upload and verify OpenList files
+        if: steps.config.outputs.enabled == 'true'
+        env:
+          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
+          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
+          OPENLIST_TOKEN: ${{ secrets.OPENLIST_TOKEN }}
+        shell: pwsh
+        run: ./scripts/mirror.ps1

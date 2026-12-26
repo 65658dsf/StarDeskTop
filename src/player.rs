@@ -1,0 +1,261 @@
+//! Videos play from the source in the standalone process. The manager only
+//! prepares a replayable stream for images and compatibility playback.
+//! Never queue more than one pending frame or cache more than one wallpaper.
+use crate::{
+    gpu::{Gpu, Pixels},
+    media::Background,
+    wallpaper::Wall,
+};
+use anyhow::{ensure, Context, Result};
+use std::{
+    fs::{self, File},
+    hash::{DefaultHasher, Hash, Hasher},
+    io::Write,
+    os::windows::process::CommandExt,
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc::{self, SyncSender, TrySendError},
+    time::{Duration, Instant},
+};
+use windows::Win32::{
+    Graphics::Imaging::*,
+    System::{Com::*, Threading::CREATE_NO_WINDOW},
+    UI::Shell::SHCreateMemStream,
+};
+const MAX_CACHE: u64 = 512 * 1024 * 1024;
+
+fn jpeg(wic: &IWICImagingFactory, p: &Pixels) -> Result<Vec<u8>> {
+    unsafe {
+        let stream = SHCreateMemStream(None).context("无法初始化本地缓存")?;
+        let encoder = wic.CreateEncoder(&GUID_ContainerFormatJpeg, std::ptr::null())?;
+        encoder.Initialize(&stream, WICBitmapEncoderNoCache)?;
+        let (mut frame, mut options) = (None, None);
+        encoder.CreateNewFrame(&mut frame, &mut options)?;
+        let frame = frame.unwrap();
+        frame.Initialize(options.as_ref())?;
+        frame.SetSize(p.w, p.h)?;
+        let mut fmt = GUID_WICPixelFormat24bppBGR;
+        frame.SetPixelFormat(&mut fmt)?;
+        let source =
+            wic.CreateBitmapFromMemory(p.w, p.h, &GUID_WICPixelFormat32bppBGR, p.w * 4, &p.bytes)?;
+        let rgb = WICConvertBitmapSource(&fmt, &source)?;
+        frame.WriteSource(&rgb, std::ptr::null())?;
+        frame.Commit()?;
+        encoder.Commit()?;
+        let mut len = 0;
+        stream.Seek(0, STREAM_SEEK_END, Some(&mut len))?;
+        ensure!(len > 0 && len <= 8 * 1024 * 1024, "壁纸单帧过大");
+        stream.Seek(0, STREAM_SEEK_SET, None)?;
+        let mut data = vec![0; len as usize];
+        let mut n = 0;
+        stream
+            .Read(data.as_mut_ptr().cast(), len as u32, Some(&mut n))
+            .ok()?;
+        ensure!(n as u64 == len);
+        Ok(data)
+    }
+}
+enum Packet {
+    Frame(u32, Pixels),
+    End(u32),
+}
+fn encode(rx: mpsc::Receiver<Packet>, path: &Path) -> Result<()> {
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let temp = path.with_extension("part");
+    let mut file = File::create(&temp)?;
+    file.write_all(b"STARDW02")?;
+    let mut total = 8u64;
+    while let Ok(packet) = rx.recv() {
+        let (time, data) = match packet {
+            Packet::Frame(ms, p) => (ms, jpeg(&wic, &p)?),
+            Packet::End(ms) => (ms, vec![]),
+        };
+        total += 8 + data.len() as u64;
+        ensure!(
+            total <= MAX_CACHE,
+            "播放缓存超过 512 MiB，请使用短一些的视频"
+        );
+        file.write_all(&time.to_le_bytes())?;
+        file.write_all(&(data.len() as u32).to_le_bytes())?;
+        file.write_all(&data)?;
+        if data.is_empty() {
+            file.flush()?;
+            drop(file);
+            fs::rename(temp, path)?;
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+pub struct Player {
+    child: Child,
+    channel: Option<SyncSender<Packet>>,
+    status: mpsc::Receiver<Result<()>>,
+    path: PathBuf,
+    last: Option<u32>,
+    still: bool,
+    worker: Option<std::thread::JoinHandle<()>>,
+    pub direct: bool,
+}
+impl Player {
+    pub fn new(data: &Path, wall: &Wall, muted: bool) -> Result<Self> {
+        Self::start(data, wall, muted, wall.kind == "video")
+    }
+    pub fn start(data: &Path, wall: &Wall, muted: bool, direct: bool) -> Result<Self> {
+        let dir = data.join("playback");
+        fs::create_dir_all(&dir)?;
+        let mut hash = DefaultHasher::new();
+        let stat = wall.file.metadata()?;
+        (2, &wall.file, stat.len(), stat.modified().ok()).hash(&mut hash);
+        let path = dir.join(format!("wall-{:016x}.sdw", hash.finish()));
+        for entry in fs::read_dir(&dir)?.flatten() {
+            let file = entry.path();
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if (direct || file != path)
+                && name.starts_with("wall-")
+                && name
+                    .get(5..21)
+                    .is_some_and(|k| k.bytes().all(|b| b.is_ascii_hexdigit()))
+                && matches!(name.get(21..), Some(".part" | ".sdw"))
+                && entry.file_type()?.is_file()
+            {
+                let _ = fs::remove_file(file);
+            }
+        }
+        let exe = std::env::current_exe()?;
+        let mut binary = exe.with_file_name("StarDeskEngine.exe");
+        if cfg!(test) && !binary.is_file() {
+            // Cargo test executables may be nested under deps/ or build/.
+            if let Some(engine) = exe
+                .ancestors()
+                .skip(2)
+                .take_while(|dir| !dir.ends_with("target"))
+                .filter(|dir| dir.ends_with("debug") || dir.ends_with("release"))
+                .map(|dir| dir.join("StarDeskEngine.exe"))
+                .find(|path| path.is_file())
+            {
+                binary = engine;
+            }
+        }
+        ensure!(
+            binary.is_file(),
+            "请把 StarDeskEngine.exe 与 StarDesk.exe 放在一起"
+        );
+        let mut cmd = Command::new(&binary);
+        cmd.creation_flags(CREATE_NO_WINDOW.0)
+            .arg(if direct { Path::new("--direct") } else { &path })
+            .arg(if muted { "silent" } else { "sound" })
+            .stdin(Stdio::piped());
+        if wall.kind == "video" {
+            cmd.arg(&wall.file);
+        }
+        let child = cmd.spawn().context("无法启动独立壁纸引擎")?;
+        let (tx, status) = mpsc::channel();
+        let mut worker = None;
+        let channel = if direct || path.is_file() {
+            None
+        } else {
+            let dest = path.clone();
+            let (sender, rx) = mpsc::sync_channel(1);
+            worker = Some(std::thread::spawn(move || {
+                let result = (|| -> Result<()> {
+                    unsafe {
+                        CoInitializeEx(None, COINIT_MULTITHREADED).ok()?;
+                    }
+                    let r = encode(rx, &dest);
+                    unsafe {
+                        CoUninitialize();
+                    }
+                    r
+                })();
+                let _ = tx.send(result);
+            }));
+            Some(sender)
+        };
+        Ok(Self {
+            direct,
+            channel,
+            child,
+            status,
+            path,
+            last: None,
+            still: wall.kind == "image",
+            worker,
+        })
+    }
+    pub fn preparing(&self) -> bool {
+        self.channel.is_some()
+    }
+    #[cfg(test)]
+    pub fn id(&self) -> u32 {
+        self.child.id()
+    }
+    pub fn command(&mut self, cmd: u8) {
+        if let Some(input) = &mut self.child.stdin {
+            let _ = input.write_all(&[cmd]);
+        }
+    }
+    pub fn check(&mut self) -> Result<()> {
+        if let Ok(result) = self.status.try_recv() {
+            result?;
+        }
+        if let Some(status) = self.child.try_wait()? {
+            anyhow::bail!("壁纸引擎意外退出 ({status})");
+        }
+        Ok(())
+    }
+    pub fn frame(&mut self, g: &Gpu, bg: &Background) -> Result<()> {
+        let Some(tx) = &self.channel else {
+            return Ok(());
+        };
+        if bg.ended || (self.still && self.last.is_some()) {
+            let end = if self.still {
+                0
+            } else {
+                self.last.unwrap_or(0) + 33
+            };
+            tx.send(Packet::End(end))?;
+            self.channel = None;
+            return Ok(());
+        }
+        if bg.frames == 0 && !self.still {
+            return Ok(());
+        }
+        let time = bg.position;
+        if self.last.is_some_and(|t| time.saturating_sub(t) < 32) {
+            return Ok(());
+        }
+        let img = g.readback(&bg.tex.tex, 0)?;
+        match tx.try_send(Packet::Frame(time, img)) {
+            Ok(()) => self.last = Some(time),
+            Err(TrySendError::Full(_)) => return Ok(()),
+            Err(TrySendError::Disconnected(_)) => return self.check(),
+        }
+        if self.still {
+            tx.send(Packet::End(0))?;
+            self.channel = None;
+        }
+        Ok(())
+    }
+}
+impl Drop for Player {
+    fn drop(&mut self) {
+        self.command(b'q');
+        self.channel = None;
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        let start = Instant::now();
+        while self.child.try_wait().is_ok_and(|v| v.is_none()) {
+            if start.elapsed() > Duration::from_millis(900) {
+                let _ = self.child.kill();
+                let _ = self.child.wait();
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(8));
+        }
+        let _ = fs::remove_file(self.path.with_extension("part"));
+    }
+}

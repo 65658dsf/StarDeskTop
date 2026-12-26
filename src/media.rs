@@ -1,0 +1,334 @@
+//! Manager previews and wallpaper tints. Video decoding is shared with the
+//! standalone engine, but the preview can sleep while the desktop plays.
+use crate::video::{Decoder, Update};
+use crate::{
+    gpu::{self, Gpu, Pixels, Texture},
+    mpkg, scene,
+    wallpaper::Wall,
+};
+use anyhow::{Context, Result};
+use std::{
+    path::{Path, PathBuf},
+    time::{Duration, Instant},
+};
+use windows::Win32::Graphics::Imaging::*;
+struct VideoSource {
+    path: PathBuf,
+    scene: Option<mpkg::Member>,
+    compatible: bool,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScenePreview {
+    Video,
+    Image,
+    Cover,
+}
+struct Video {
+    decoder: Decoder,
+    start: Option<Instant>,
+    target: (u32, u32),
+    next_color: Instant,
+    paused: Option<Instant>,
+    position: u32,
+    looped: bool,
+}
+impl Video {
+    fn target((w, h): (u32, u32), source: &VideoSource) -> (u32, u32) {
+        let (mw, mh) = if source.compatible {
+            (1600., 1000.)
+        } else if source.scene.is_some() {
+            (2560., 1440.)
+        } else {
+            (2560., 1600.)
+        };
+        let k = (mw / w as f32).min(mh / h as f32).min(1.);
+        (
+            (w as f32 * k).round().max(1.) as u32,
+            (h as f32 * k).round().max(1.) as u32,
+        )
+    }
+    fn open(g: &Gpu, source: &VideoSource) -> Result<Self> {
+        let decoder = Decoder::open(&g.device, &source.path, source.scene)?;
+        let target = Self::target(decoder.size, source);
+
+        Ok(Self {
+            decoder,
+            start: None,
+            target,
+            next_color: Instant::now(),
+            paused: None,
+            position: 0,
+            looped: false,
+        })
+    }
+    fn tick(&mut self, g: &Gpu, texture: &mut Texture) -> Result<bool> {
+        let time = match self
+            .decoder
+            .advance(&g.ctx, self.start.map(|t| t.elapsed()))?
+        {
+            Update::Frame(time) => time,
+            Update::End => {
+                self.looped = true;
+                self.start = None;
+                return Ok(false);
+            }
+            Update::Wait(delay) => {
+                debug_assert!(!delay.is_zero());
+                return Ok(false);
+            }
+        };
+        self.start.get_or_insert_with(|| Instant::now() - time);
+        self.position = time.as_millis().min(u128::from(u32::MAX)) as u32;
+        let target = self.target;
+        if (texture.w, texture.h) != target {
+            *texture = Texture::new(g, target.0, target.1)?;
+        }
+        self.decoder.planes.convert(g, texture)?;
+        if Instant::now() >= self.next_color {
+            self.next_color = Instant::now() + Duration::from_secs(3);
+            if let Ok(p) = g.readback(
+                &texture.tex,
+                texture.w.max(texture.h).ilog2().saturating_sub(4),
+            ) {
+                texture.tone = p.tone();
+            }
+        }
+
+        Ok(true)
+    }
+}
+struct Animation {
+    decoder: IWICBitmapDecoder,
+    canvas: Option<crate::gif_canvas::Canvas>,
+    next: Instant,
+    index: u32,
+    count: u32,
+    delay: u32,
+}
+impl Animation {
+    fn display(&mut self, g: &Gpu, tex: &mut Texture) -> Result<()> {
+        let raw;
+        let p = if let Some(canvas) = &mut self.canvas {
+            self.delay = canvas.draw(&g.wic, &self.decoder, self.index)?;
+            &canvas.image
+        } else {
+            raw = gpu::pixels(&g.wic, &self.decoder, self.index, 2560)?;
+            &raw
+        };
+        if tex.w != p.w || tex.h != p.h {
+            *tex = Texture::new(g, p.w, p.h)?;
+        }
+        tex.upload(g, p);
+        self.next = Instant::now() + Duration::from_millis(self.delay.into());
+        Ok(())
+    }
+}
+pub struct Background {
+    pub id: String,
+    pub tex: Texture,
+    video: Option<Video>,
+    source: Option<VideoSource>,
+    pub scene_preview: Option<ScenePreview>,
+    gif: Option<Animation>,
+    paused: bool,
+    pub frames: u64,
+    pub position: u32,
+    pub ended: bool,
+}
+impl Background {
+    pub fn open(g: &Gpu, wall: Option<&Wall>) -> Result<Self> {
+        let mut out = Self {
+            id: wall.map(|w| w.id.clone()).unwrap_or_default(),
+            tex: Texture::new(g, 1, 1)?,
+            video: None,
+            source: None,
+            scene_preview: None,
+            gif: None,
+            paused: false,
+            frames: 0,
+            position: 0,
+            ended: false,
+        };
+        out.tex.upload(
+            g,
+            &Pixels {
+                w: 1,
+                h: 1,
+                bytes: vec![109, 69, 56, 255],
+            },
+        );
+        let Some(wall) = wall else { return Ok(out) };
+        let path = match wall.kind {
+            "video" => {
+                let source = VideoSource {
+                    path: wall.file.clone(),
+                    scene: None,
+                    compatible: false,
+                };
+                out.video = Some(Video::open(g, &source)?);
+                out.source = Some(source);
+                None
+            }
+            "image" | "gif" => Some(wall.file.as_path()),
+            "scene" => {
+                if out.open_scene(g, &wall.file).is_ok() {
+                    return Ok(out);
+                }
+                out.scene_preview = Some(ScenePreview::Cover);
+                wall.preview.as_deref()
+            }
+            _ => wall.preview.as_deref(),
+        };
+        if let Some(p) = path {
+            if let Ok(dec) = gpu::decoder(&g.wic, p) {
+                let count = unsafe { dec.GetFrameCount()? };
+                if count > 1 {
+                    let mut animation = Animation {
+                        canvas: crate::gif_canvas::Canvas::new(&dec),
+                        decoder: dec,
+                        index: 0,
+                        count,
+                        next: Instant::now(),
+                        delay: 80,
+                    };
+                    animation.display(g, &mut out.tex)?;
+                    out.frames = 1;
+                    out.gif = Some(animation);
+                } else {
+                    let image = gpu::pixels(&g.wic, &dec, 0, 2560)?;
+                    out.tex = Texture::new(g, image.w, image.h)?;
+                    out.tex.upload(g, &image);
+                }
+            } else if out.video.is_none() {
+                anyhow::bail!("无法解码这张图片，请安装对应的 Windows 图像扩展")
+            }
+        }
+        Ok(out)
+    }
+    fn open_scene(&mut self, g: &Gpu, path: &Path) -> Result<()> {
+        match scene::open(path)? {
+            scene::Preview::Video(member) => {
+                let source = VideoSource {
+                    path: path.to_owned(),
+                    scene: Some(member),
+                    compatible: false,
+                };
+                let mut video = Video::open(g, &source)?;
+                if video.tick(g, &mut self.tex)? {
+                    self.frames = 1;
+                }
+                self.video = Some(video);
+                self.source = Some(source);
+                self.scene_preview = Some(ScenePreview::Video);
+            }
+            scene::Preview::Image(blocks) => {
+                self.tex = Texture::from_scene(g, &blocks)?;
+                self.scene_preview = Some(ScenePreview::Image);
+            }
+        }
+        Ok(())
+    }
+    pub fn pause(&mut self, on: bool) {
+        if self.paused == on {
+            return;
+        }
+        self.paused = on;
+        if let Some(v) = &mut self.video {
+            if on {
+                v.paused = Some(Instant::now());
+            } else if let (Some(at), Some(start)) = (v.paused.take(), v.start.as_mut()) {
+                *start += at.elapsed();
+            }
+        }
+    }
+    pub fn prepare_cache(&mut self) -> Result<()> {
+        if let Some(source) = &mut self.source {
+            source.compatible = true;
+            if let Some(v) = &mut self.video {
+                v.target = Video::target(v.decoder.size, source);
+            }
+        }
+        if let Some(v) = &mut self.video {
+            if v.start.is_some() {
+                v.decoder.seek(Duration::ZERO)?;
+            }
+            v.start = None;
+            v.looped = false;
+        }
+        if let Some(f) = &mut self.gif {
+            f.index = 0;
+            f.next = Instant::now();
+        }
+        self.ended = false;
+        self.frames = 0;
+        self.position = 0;
+        Ok(())
+    }
+    // Retain the last texture for widgets, without keeping a decoder surface pool.
+    pub fn release_decoder(&mut self) {
+        self.video = None;
+    }
+    pub fn animated(&self) -> bool {
+        (self.gif.is_some() || self.source.is_some()) && !self.paused
+    }
+    pub fn update(&mut self, g: &Gpu) -> Result<bool> {
+        if self.paused {
+            return Ok(false);
+        }
+        if self.video.is_none() {
+            if let Some(path) = &self.source {
+                let mut video = Video::open(g, path)?;
+                if self.position > 0 {
+                    let _ = video
+                        .decoder
+                        .seek(Duration::from_millis(self.position.into()));
+                }
+                self.video = Some(video);
+            }
+        }
+        if let Some(v) = &mut self.video {
+            let changed = v.tick(g, &mut self.tex)?;
+            self.ended = v.looped;
+            self.position = v.position;
+            if changed {
+                self.frames += 1;
+                return Ok(true);
+            }
+        }
+        if let Some(f) = &mut self.gif {
+            if Instant::now() >= f.next {
+                if self.frames > 0 {
+                    f.index = (f.index + 1) % f.count;
+                    if f.index == 0 {
+                        self.ended = true;
+                    }
+                }
+                self.position = if f.index == 0 {
+                    0
+                } else {
+                    self.position.saturating_add(f.delay)
+                };
+                f.display(g, &mut self.tex)?;
+                self.frames += 1;
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+pub fn thumbnail(path: &Path) -> Result<Pixels> {
+    use windows::Win32::System::Com::*;
+    let wic: IWICImagingFactory =
+        unsafe { CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)? };
+    let dec = if crate::mpkg::is_package(path) {
+        let preview = crate::mpkg::read(path)?.preview.context("包内没有预览图")?;
+        let stream = preview.stream(&wic, path)?;
+        unsafe {
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?
+        }
+    } else {
+        gpu::decoder(&wic, path).context("缩略图读取失败")?
+    };
+    gpu::pixels(&wic, &dec, 0, 396)
+}

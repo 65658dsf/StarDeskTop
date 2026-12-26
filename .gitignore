@@ -1,0 +1,6 @@
+/.tools/
+/target/
+/dist/
+/tmp/
+/node_modules/
+*.log

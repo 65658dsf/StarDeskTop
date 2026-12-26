@@ -1,0 +1,480 @@
+//! Portable stable releases. Only the two configured origins can supply
+//! updates. A manifest never chooses a URL, local path or executable.
+mod net;
+use crate::config::UpdateSource;
+use anyhow::{bail, ensure, Context, Result};
+use serde::Deserialize;
+use std::{
+    fs::{self, File},
+    io::{Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc, Arc,
+    },
+    time::{Duration, Instant},
+};
+
+const REPO: &str = "65658dsf/StarDeskTop";
+const MIRROR: &str = "oss.xzncraft.cn";
+const FOLDERS: [&str; 2] = ["/stardesktop", "/xzn/stardesktop"];
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
+
+fn version(value: &str) -> Result<[u16; 3]> {
+    let mut fields = value.split('.');
+    let mut parts = [0; 3];
+    for part in &mut parts {
+        let field = fields.next().context("版本号不完整")?;
+        *part = field.parse()?;
+        ensure!(field == part.to_string(), "版本号格式不正确");
+    }
+    ensure!(fields.next().is_none(), "只接受正式版");
+    Ok(parts)
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct Release {
+    pub version: String,
+    filename: String,
+    pub size: u64,
+    sha256: String,
+}
+
+impl Release {
+    fn parse(body: &str) -> Result<Self> {
+        let release: Self = serde_json::from_str(body.trim_start_matches('\u{feff}'))?;
+        version(&release.version)?;
+        ensure!(
+            release.filename == format!("StarDesk-{}-windows-x64.zip", release.version),
+            "更新包名称不正确"
+        );
+        ensure!(
+            (1..=512 * 1024 * 1024).contains(&release.size)
+                && release.sha256.len() == 64
+                && release.sha256.bytes().all(|c| c.is_ascii_hexdigit()),
+            "更新信息不完整"
+        );
+        Ok(release)
+    }
+    fn newer(&self) -> bool {
+        matches!((version(&self.version), version(VERSION)), (Ok(remote), Ok(local)) if remote > local)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Route {
+    Mainland,
+    GitHub,
+}
+
+impl Route {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Mainland => "中国大陆 · OpenList",
+            Self::GitHub => "GitHub",
+        }
+    }
+    fn routes(source: UpdateSource, mainland: impl FnOnce() -> bool) -> &'static [Self] {
+        match source {
+            UpdateSource::Mainland => &[Self::Mainland],
+            UpdateSource::GitHub => &[Self::GitHub],
+            UpdateSource::Auto if mainland() => &[Self::Mainland, Self::GitHub],
+            UpdateSource::Auto => &[Self::GitHub],
+        }
+    }
+    fn open(self, package: Option<&Release>) -> Result<net::Response> {
+        let filename = package.map_or("latest.json", |p| &p.filename);
+        let timeout = if package.is_none() { 7000 } else { 20000 };
+        match self {
+            Self::GitHub => {
+                let path = match package {
+                    Some(p) => format!("/{REPO}/releases/download/v{}/{filename}", p.version),
+                    None => format!("/{REPO}/releases/latest/download/latest.json"),
+                };
+                net::request("github.com", &path, None, timeout)
+            }
+            Self::Mainland => {
+                for folder in FOLDERS {
+                    let path = format!("{folder}/{filename}");
+                    let body = serde_json::json!({"path":path}).to_string();
+                    let info: serde_json::Value = serde_json::from_str(&net::text(net::request(
+                        MIRROR,
+                        "/api/fs/get",
+                        Some(&body),
+                        7000,
+                    )?)?)?;
+                    if info["code"] != 200 {
+                        continue;
+                    }
+                    ensure!(
+                        info["data"]["name"] == filename && info["data"]["is_dir"] == false,
+                        "镜像文件名不匹配"
+                    );
+                    let mut url = format!("/d{path}");
+                    if let Some(sign) = info["data"]["sign"].as_str().filter(|s| !s.is_empty()) {
+                        ensure!(
+                            sign.len() <= 1024
+                                && sign
+                                    .bytes()
+                                    .all(|b| b.is_ascii_alphanumeric() || b"-_:=".contains(&b)),
+                            "下载签名格式错误"
+                        );
+                        url.push_str("?sign=");
+                        url.push_str(sign);
+                    }
+                    return net::request(MIRROR, &url, None, timeout);
+                }
+                bail!("大陆镜像暂未同步")
+            }
+        }
+    }
+}
+
+struct Partial(PathBuf);
+impl Drop for Partial {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.0);
+    }
+}
+
+fn save_package(
+    mut input: impl Read,
+    dir: &Path,
+    release: &Release,
+    mut progress: impl FnMut(u64) -> Result<()>,
+) -> Result<PathBuf> {
+    use std::os::windows::fs::OpenOptionsExt;
+    fs::create_dir_all(dir).context("无法创建更新目录")?;
+    let path = dir.join(&release.filename);
+    let temp = dir.join(format!("{}.{}.part", release.filename, std::process::id()));
+    // Use an exclusive handle, never follow an existing file during writing.
+    let mut out = File::options()
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .open(&temp)
+        .context("无法创建下载文件")?;
+    let partial = Partial(temp);
+    let result = (|| -> Result<()> {
+        let hash = net::sha256()?;
+        let mut total = 0u64;
+        let mut buf = vec![0; 64 * 1024];
+        loop {
+            progress(total)?;
+            let n = input.read(&mut buf).context("下载中断，请重试")?;
+            if n == 0 {
+                break;
+            }
+            total += n as u64;
+            ensure!(total <= release.size, "更新包超过预期大小");
+            hash.update(&buf[..n])?;
+            out.write_all(&buf[..n])
+                .context("写入失败，请检查可用空间")?;
+        }
+        ensure!(total == release.size, "更新包不完整");
+        ensure!(
+            hash.finish()?.eq_ignore_ascii_case(&release.sha256),
+            "更新包 SHA-256 校验失败"
+        );
+        out.sync_all().context("无法保存更新包")?;
+        progress(total)?;
+        Ok(())
+    })();
+    drop(out);
+    result?;
+    fs::rename(&partial.0, &path).context("无法保存更新包，请关闭正在使用的压缩包")?;
+    Ok(path)
+}
+
+pub enum State {
+    Idle,
+    Checking,
+    Latest,
+    Available,
+    Downloading(u64),
+    Cancelling,
+    Ready(PathBuf),
+    Error(String),
+}
+
+enum Event {
+    Route(Route, bool),
+    Progress(u64),
+    Finished(Result<Outcome>),
+}
+enum Outcome {
+    Checked(Release),
+    Saved(PathBuf),
+}
+
+struct Job {
+    events: mpsc::Receiver<Event>,
+    cancel: Arc<AtomicBool>,
+}
+impl Drop for Job {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+pub struct Controller {
+    pub state: State,
+    pub route: Option<Route>,
+    pub fallback: bool,
+    pub release: Option<Release>,
+    next: Instant,
+    job: Option<Job>,
+}
+
+impl Default for Controller {
+    fn default() -> Self {
+        Self {
+            state: State::Idle,
+            route: None,
+            fallback: false,
+            release: None,
+            job: None,
+            next: Instant::now() + Duration::from_secs(12),
+        }
+    }
+}
+
+impl Controller {
+    pub fn busy(&self) -> bool {
+        self.job.is_some()
+    }
+    pub fn available(&self) -> bool {
+        self.release.as_ref().is_some_and(Release::newer)
+    }
+    pub fn due(&self) -> bool {
+        !self.busy() && self.next <= Instant::now() && !matches!(self.state, State::Ready(_))
+    }
+    pub fn cancel(&mut self) {
+        if let Some(job) = &self.job {
+            job.cancel.store(true, Ordering::Relaxed);
+            self.state = State::Cancelling;
+        }
+    }
+    pub fn start(&mut self, hwnd: usize, source: UpdateSource, destination: Option<PathBuf>) {
+        if self.busy() {
+            return;
+        }
+        let download =
+            destination.and_then(|dir| Some((dir, self.release.clone().filter(Release::newer)?)));
+        if download.is_some() {
+            self.state = State::Downloading(0);
+        } else {
+            self.release = None;
+            self.next = Instant::now() + CHECK_INTERVAL;
+            self.state = State::Checking;
+        }
+        self.route = None;
+        self.fallback = false;
+        let (sender, events) = mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.job = Some(Job {
+            events,
+            cancel: cancel.clone(),
+        });
+        std::thread::spawn(move || {
+            let send = |event| {
+                if sender.send(event).is_ok() {
+                    crate::wake(hwnd);
+                }
+            };
+            let mut result = Err(anyhow::anyhow!("无法连接更新服务"));
+            for (i, &route) in Route::routes(source, net::mainland).iter().enumerate() {
+                if cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                send(Event::Route(route, i != 0));
+                result = (|| {
+                    let response = route
+                        .open(download.as_ref().map(|(_, release)| release))
+                        .context("无法连接下载源，请重试或切换线路")?;
+                    if let Some((dir, release)) = &download {
+                        let mut last = Instant::now();
+                        let path = save_package(response, dir, release, |bytes| {
+                            ensure!(!cancel.load(Ordering::Relaxed), "已取消");
+                            if last.elapsed() >= Duration::from_millis(125) {
+                                last = Instant::now();
+                                send(Event::Progress(bytes));
+                            }
+                            Ok(())
+                        })?;
+                        Ok(Outcome::Saved(path))
+                    } else {
+                        let release = Release::parse(&net::text(response)?)
+                            .context("更新信息无效，请稍后重试")?;
+                        Ok(Outcome::Checked(release))
+                    }
+                })();
+                if result.is_ok() {
+                    break;
+                }
+            }
+            send(Event::Finished(result));
+        });
+    }
+    pub fn collect(&mut self) -> bool {
+        let mut changed = false;
+        while let Some(job) = &self.job {
+            let event = match job.events.try_recv() {
+                Ok(event) => event,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    Event::Finished(Err(anyhow::anyhow!("更新任务已中断")))
+                }
+            };
+            changed = true;
+            match event {
+                Event::Route(route, fallback) => {
+                    self.route = Some(route);
+                    self.fallback = fallback;
+                    if matches!(self.state, State::Downloading(_)) {
+                        self.state = State::Downloading(0);
+                    }
+                }
+                Event::Progress(n) if !job.cancel.load(Ordering::Relaxed) => {
+                    self.state = State::Downloading(n)
+                }
+                Event::Progress(_) => {}
+                Event::Finished(result) => {
+                    self.state = match result {
+                        Ok(Outcome::Saved(path)) => State::Ready(path),
+                        _ if job.cancel.load(Ordering::Relaxed) => {
+                            if self.available() {
+                                State::Available
+                            } else {
+                                State::Idle
+                            }
+                        }
+                        Ok(Outcome::Checked(release)) => {
+                            self.release = Some(release);
+                            if self.available() {
+                                State::Available
+                            } else {
+                                State::Latest
+                            }
+                        }
+                        Err(e) => State::Error(e.to_string()),
+                    };
+                    self.job = None;
+                }
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn manifest() -> serde_json::Value {
+        serde_json::json!({
+            "version": "1.10.0",
+            "filename": "StarDesk-1.10.0-windows-x64.zip",
+            "size": 3,
+            "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+        })
+    }
+
+    #[test]
+    fn stable_release_only() -> Result<()> {
+        assert!(version("1.10.0")? > version("1.9.99")?);
+        assert_eq!(
+            version(VERSION)?[0],
+            env!("CARGO_PKG_VERSION_MAJOR").parse::<u16>()?
+        );
+        for bad in [
+            "",
+            "1.01.0",
+            "v1.2.3",
+            "1.2",
+            "1.2.3.4",
+            "1.2.3-beta",
+            "1.0.+3",
+            "1.1.999999",
+        ] {
+            assert!(version(bad).is_err());
+        }
+        let mut release = Release::parse(&manifest().to_string())?;
+        release.version = VERSION.into();
+        assert!(!release.newer());
+        for (field, value) in [
+            ("filename", "../StarDesk.exe".into()),
+            ("filename", "StarDesk-1.9.9-windows-x64.zip".into()),
+            ("sha256", "z".repeat(64).into()),
+            ("sha256", "0".into()),
+            ("size", 0.into()),
+            ("size", (512 * 1024 * 1024 + 1).into()),
+        ] {
+            let mut json = manifest();
+            json[field] = value;
+            assert!(Release::parse(&json.to_string()).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn explicit_sources_skip_region_detection() {
+        use Route::*;
+        assert_eq!(
+            Route::routes(UpdateSource::Auto, || true),
+            &[Mainland, GitHub]
+        );
+        assert_eq!(Route::routes(UpdateSource::Auto, || false), &[GitHub]);
+        assert_eq!(
+            Route::routes(UpdateSource::GitHub, || unreachable!()),
+            &[GitHub]
+        );
+        assert_eq!(
+            Route::routes(UpdateSource::Mainland, || unreachable!()),
+            &[Mainland]
+        );
+    }
+
+    #[test]
+    fn only_verified_packages_replace_a_file() -> Result<()> {
+        let dir = crate::config::data_dir()?.join("verify-update");
+        let release = Release::parse(&manifest().to_string())?;
+        let path = save_package(&b"abc"[..], &dir, &release, |_| Ok(()))?;
+        assert_eq!(fs::read(&path)?, b"abc");
+        for body in [&b"ab"[..], b"abcx", b"abd"] {
+            assert!(save_package(body, &dir, &release, |_| Ok(())).is_err());
+        }
+        assert!(save_package(&b"abc"[..], &dir, &release, |n| {
+            ensure!(n == 0, "cancel");
+            Ok(())
+        })
+        .is_err());
+        assert_eq!(fs::read(&path)?, b"abc");
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "downloads the public stable release to an isolated test directory"]
+    fn live_release_download() -> Result<()> {
+        let route = if std::env::var_os("STARDESK_TEST_OPENLIST").is_some() {
+            Route::Mainland
+        } else {
+            Route::GitHub
+        };
+        let release = Release::parse(&net::text(route.open(None)?)?)?;
+        let dir = crate::config::data_dir()?.join("Updates");
+        let package = save_package(route.open(Some(&release))?, &dir, &release, |_| Ok(()))?;
+        println!(
+            "{} {} {} {}",
+            route.label(),
+            release.version,
+            release.sha256,
+            package.display()
+        );
+        Ok(())
+    }
+}

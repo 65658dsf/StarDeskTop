@@ -1,0 +1,2430 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+mod accent;
+mod apps;
+mod autostart;
+mod config;
+mod dashboard;
+mod desktop_icons;
+#[cfg(test)]
+mod desktop_test;
+mod file_drop;
+mod gif_canvas;
+mod gpu;
+mod group_edit;
+mod guides;
+mod icon_drag;
+mod imports;
+mod media;
+mod memory;
+mod monitor;
+mod mpkg;
+mod native;
+mod player;
+mod scene;
+mod shell_menu;
+mod update;
+mod video;
+mod view;
+mod wallpaper;
+use anyhow::{bail, ensure, Context, Result};
+use config::{group_key, group_name, Config, GROUP_PAGE, WIDGETS};
+use gpu::{Gpu, Screen};
+use media::Background;
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+use view::{Hit, Ui};
+use wallpaper::{Engine, Wall};
+use windows::{
+    core::{w, HSTRING},
+    Win32::{
+        Foundation::*,
+        Media::MediaFoundation::*,
+        System::{
+            Com::*,
+            Ole::{OleInitialize, OleUninitialize},
+            WinRT::*,
+        },
+        UI::{HiDpi::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*},
+    },
+};
+
+struct Thumbnails {
+    requests: mpsc::SyncSender<(String, PathBuf)>,
+    results: mpsc::Receiver<(String, Option<gpu::Pixels>)>,
+    requested: HashSet<String>,
+}
+impl Thumbnails {
+    fn new(hwnd: HWND) -> Self {
+        let main = hwnd.0 as usize;
+        let (requests, jobs) = mpsc::sync_channel::<(String, PathBuf)>(24);
+        let (tx, results) = mpsc::sync_channel(2);
+        std::thread::spawn(move || unsafe {
+            if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
+                return;
+            }
+            for (id, path) in jobs {
+                if tx.send((id, media::thumbnail(&path).ok())).is_err() {
+                    break;
+                }
+                wake(main);
+            }
+            CoUninitialize();
+        });
+        Self {
+            requests,
+            results,
+            requested: HashSet::new(),
+        }
+    }
+}
+
+struct WidgetDrag {
+    hwnd: HWND,
+    start: POINT,
+    bounds: RECT,
+    edges: native::Edges,
+    click: Option<Hit>,
+    guides: Option<guides::Guides>,
+    old_size: Option<(i32, i32)>,
+    old_page: Option<usize>,
+}
+
+struct Desk {
+    data: PathBuf,
+    ui: PathBuf,
+    cfg: Config,
+    autostart: autostart::Controller,
+    updates: update::Controller,
+    accent: accent::Accent,
+    engine: Engine,
+    starting: Option<wallpaper::Startup>,
+    shell_menu: Option<shell_menu::Pending>,
+    importing: Option<mpsc::Receiver<imports::Batch>>,
+    walls: Vec<Wall>,
+    entries: Vec<apps::Entry>,
+    main: Screen,
+    widgets: BTreeMap<String, Screen>,
+    desktop_icons: Option<desktop_icons::DesktopIcons>,
+    player: Option<player::Player>,
+    live: Option<Background>,
+    preview: Option<Background>,
+    fallback: Background,
+    gpu: Gpu,
+    panel: Ui,
+    editor: Option<native::Editor>,
+    group_editor: Option<group_edit::GroupEditor>,
+    drag_preview: Option<Screen>,
+    pointer_dirty: HashSet<usize>,
+    pressed: Option<(Hit, [f32; 2])>,
+    paused: bool,
+    hidden: bool,
+    in_tray: bool,
+    acrylic: bool,
+    visible: bool,
+    dirty: bool,
+    widget_dirty: bool,
+    sensor: monitor::Monitor,
+    ticks: u64,
+    cursor: Option<WidgetDrag>,
+    last_widget_frame: Instant,
+    desktop_stamp: Vec<(PathBuf, Option<std::time::SystemTime>)>,
+    icons: Option<mpsc::Receiver<Vec<apps::Entry>>>,
+    thumbs: Thumbnails,
+    last_clock: Instant,
+}
+impl Drop for Desk {
+    fn drop(&mut self) {
+        self.editor = None;
+        self.desktop_icons.take();
+        if self.in_tray {
+            native::tray(self.main.hwnd, false);
+        }
+    }
+}
+fn wake(main: usize) {
+    unsafe {
+        let _ = PostMessageW(Some(HWND(main as _)), native::WAKE, WPARAM(0), LPARAM(0));
+    }
+}
+impl Desk {
+    fn new() -> Result<Self> {
+        let data = config::data_dir()?;
+        let ui = config::install_ui(&data)?;
+        let mut cfg = Config::read(&data)?;
+        if !dashboard::valid(&cfg.custom_layout) {
+            cfg.custom_layout.clear();
+        }
+        apps::upgrade_groups(&mut cfg);
+        let engine = if cfg!(test) || !cfg.extension {
+            Engine::default()
+        } else {
+            Engine::find()
+        };
+        let walls = engine.catalogue(&ui, &cfg.imports);
+        let hwnd = native::main_window()?;
+        let acrylic = native::acrylic(hwnd, cfg.glass);
+        let gpu = Gpu::new()?;
+        let mut main = Screen::new(&gpu, hwnd)?;
+        main.drops = file_drop::Registration::new(hwnd).ok();
+        let fallback = Background::open(&gpu, None)?;
+        let mut d = Self {
+            accent: accent::Accent::new(&data),
+            desktop_icons: (!cfg!(test)).then(|| desktop_icons::DesktopIcons::new(&data)),
+            data,
+            ui,
+            cfg,
+            autostart: autostart::Controller::default(),
+            updates: update::Controller::default(),
+            engine,
+            starting: None,
+            shell_menu: None,
+            importing: None,
+            walls,
+            entries: vec![],
+            gpu,
+            main,
+            live: None,
+            preview: None,
+            fallback,
+            player: None,
+            widgets: BTreeMap::new(),
+            panel: Ui::new(),
+            editor: None,
+            group_editor: None,
+            drag_preview: None,
+            pointer_dirty: HashSet::new(),
+            pressed: None,
+            paused: false,
+            hidden: false,
+            acrylic,
+            in_tray: !cfg!(test) && native::tray(hwnd, true),
+            visible: true,
+            dirty: true,
+            widget_dirty: true,
+            sensor: monitor::Monitor::new(hwnd),
+            ticks: 0,
+            cursor: None,
+            last_widget_frame: Instant::now(),
+            desktop_stamp: vec![],
+            icons: None,
+            thumbs: Thumbnails::new(hwnd),
+            last_clock: Instant::now(),
+        };
+        if d.main.drops.is_none() {
+            d.toast("未能启用从资源管理器拖入文件", true);
+        }
+        if let Err(e) = d.accent.restore() {
+            d.cfg.system_accent = false;
+            d.toast(&format!("无法恢复 Windows 主题色 · {e}"), true);
+        }
+        if let Some(w) = d
+            .walls
+            .iter()
+            .find(|w| {
+                Some(&w.id) == d.cfg.current.as_ref() && matches!(w.kind, "image" | "video" | "gif")
+            })
+            .cloned()
+        {
+            if let Err(e) = d.play_local(&w) {
+                d.toast(&e.to_string(), true);
+            }
+        }
+        if let Err(e) = d.sync_preview() {
+            d.toast(&e.to_string(), true);
+        }
+        d.scan();
+        if let Err(e) = d.widget_sync() {
+            d.toast(&e.to_string(), true);
+        }
+        Ok(d)
+    }
+    fn toast(&mut self, text: &str, _error: bool) {
+        self.panel.toast = Some((text.into(), Instant::now()));
+        self.dirty = true;
+    }
+    fn save(&self) -> Result<()> {
+        self.cfg.save(&self.data)
+    }
+    fn system_id(&self) -> Option<String> {
+        let id = self.engine.current.as_ref().map(|p| wallpaper::key(p));
+        self.walls
+            .iter()
+            .find(|w| {
+                id.as_deref() == Some(&w.id)
+                    || w.project
+                        .as_ref()
+                        .is_some_and(|p| Some(wallpaper::key(p)) == id)
+            })
+            .or_else(|| self.walls.iter().find(|w| w.source == "system"))
+            .map(|w| w.id.clone())
+    }
+    fn current(&self) -> Option<String> {
+        self.cfg
+            .current
+            .clone()
+            .filter(|_| self.player.is_some())
+            .or_else(|| self.system_id())
+    }
+
+    fn scan(&mut self) {
+        self.desktop_stamp = apps::desktop_stamp();
+        let cfg = self.cfg.clone();
+        let (tx, rx) = mpsc::channel();
+        let hwnd = self.main.hwnd.0 as usize;
+        std::thread::spawn(move || unsafe {
+            if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
+                return;
+            }
+            let items = apps::scan(&cfg);
+            CoUninitialize();
+            if tx.send(items).is_ok() {
+                wake(hwnd);
+            }
+        });
+        self.icons = Some(rx);
+    }
+    // Only visible wallpaper cards produce jobs, even for huge libraries.
+    fn request_thumbs(&mut self) {
+        let Some(hits) = self.panel.hits.get(&(self.main.hwnd.0 as usize)) else {
+            return;
+        };
+        for hit in hits.iter().filter(|h| h.name == "select") {
+            let id = &hit.id;
+            if self.gpu.images.contains_key(id) || self.thumbs.requested.contains(id) {
+                continue;
+            }
+            let Some(wall) = self.walls.iter().find(|w| w.id == *id) else {
+                continue;
+            };
+            let path = wall
+                .preview
+                .as_ref()
+                .or_else(|| matches!(wall.kind, "image" | "gif").then_some(&wall.file));
+            if let Some(path) = path {
+                if self
+                    .thumbs
+                    .requests
+                    .try_send((id.clone(), path.clone()))
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            self.thumbs.requested.insert(id.clone());
+        }
+    }
+    fn regroup(&mut self) {
+        for e in &mut self.entries {
+            e.group = self.cfg.assignments.get(&e.id).unwrap_or(&e.auto).clone();
+        }
+        self.dirty = true;
+        self.widget_dirty = true;
+        self.panel.group_pages.retain(|name, page| {
+            let count = self.entries.iter().filter(|e| e.group == *name).count();
+            let key = group_key(name);
+            let capacity = self.widgets.get(&key).map_or(GROUP_PAGE, |s| {
+                self.cfg.group_capacity(&key, s.width, s.height, count)
+            });
+            *page = (*page).min(count.div_ceil(capacity).saturating_sub(1));
+            self.cfg.pinned(name)
+        });
+    }
+    fn collect(&mut self) {
+        if !cfg!(test) && self.cfg.auto_update_check && self.updates.due() {
+            self.updates
+                .start(self.main.hwnd.0 as usize, self.cfg.update_source, None);
+        }
+        if self.updates.collect() {
+            self.dirty = true;
+            if self.panel.modal.is_none() && self.visible {
+                match self.updates.state {
+                    update::State::Available => {
+                        self.toast("发现新版本，可在「设置 → 软件更新」下载", false)
+                    }
+                    update::State::Ready(_) => {
+                        self.toast("更新包已校验，可在「软件更新」中打开位置", false)
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if let Some(result) = self.autostart.collect() {
+            self.dirty = true;
+            match result {
+                Ok(autostart::Request::Check) => {}
+                Ok(autostart::Request::Change(level)) => {
+                    if let Some(level) = level {
+                        self.cfg.startup_level = level;
+                    }
+                    if self.save().is_err() {
+                        self.toast("启动任务已更新，权限偏好未能保存", true);
+                    } else if level.is_some() {
+                        self.toast("已开启开机自启动，下次登录时生效", false);
+                    } else {
+                        self.toast("已关闭开机自启动", false);
+                    }
+                }
+                Err(e) => self.toast(&e.to_string(), true),
+            }
+        }
+        if let Some(rx) = &self.importing {
+            match rx.try_recv() {
+                Ok(batch) => {
+                    self.importing = None;
+                    if let Err(e) = self.finish_import(batch) {
+                        self.toast(&format!("{e:#}"), true);
+                    }
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.importing = None;
+                    self.toast("壁纸导入已中断", true);
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.shell_menu {
+            match rx.try_recv() {
+                Err(mpsc::TryRecvError::Empty) => {}
+                result => {
+                    self.shell_menu = None;
+                    match result {
+                        Ok(Ok(shell_menu::Outcome::Rescan)) => self.scan(),
+                        Ok(Ok(shell_menu::Outcome::Dismissed)) => {}
+                        Ok(Ok(shell_menu::Outcome::Wallpaper { action, id })) => {
+                            // The library can refresh while the popup is open. Never
+                            // dispatch a command by card position or current preview.
+                            if self.panel.modal.is_none()
+                                && self.walls.iter().any(|wall| {
+                                    wall.id == id
+                                        && (action != "forgetWall" || wall.source == "import")
+                                })
+                            {
+                                let hit = Hit {
+                                    name: action,
+                                    id,
+                                    ..Default::default()
+                                };
+                                if let Err(e) = self.action(self.main.hwnd, hit) {
+                                    self.toast(&format!("{e:#}"), true);
+                                }
+                            }
+                        }
+                        Ok(Err(e)) => self.toast(&format!("{e:#}"), true),
+                        Err(_) => self.toast("右键菜单已中断", true),
+                    }
+                }
+            }
+        }
+        if let Some(rx) = &self.icons {
+            if let Ok(items) = rx.try_recv() {
+                self.entries = items;
+                self.icons = None;
+                let upgrading = self.cfg.widgets.iter().any(|w| w == "apps");
+                apps::restore_widget(&mut self.cfg, &self.entries);
+                self.regroup();
+                if let Err(e) =
+                    self.widget_sync()
+                        .and_then(|_| if upgrading { self.save() } else { Ok(()) })
+                {
+                    self.toast(&e.to_string(), true);
+                }
+            }
+        }
+        while let Ok((id, result)) = self.thumbs.results.try_recv() {
+            // Leave unreadable items in the set until the next refresh.
+            if let Some(pixels) = result {
+                // A selected scene may already have a sharper thumbnail from the GPU.
+                if self.gpu.images.contains_key(&id)
+                    || self.gpu.add_bitmap(id.clone(), &pixels).is_ok()
+                {
+                    self.thumbs.requested.remove(&id);
+                }
+            }
+            self.dirty = true;
+        }
+    }
+    fn widget_sync(&mut self) -> Result<()> {
+        let counts: BTreeMap<&str, usize> =
+            self.entries.iter().fold(BTreeMap::new(), |mut map, e| {
+                *map.entry(e.group.as_str()).or_default() += 1;
+                map
+            });
+        self.widgets.retain(|key, view| {
+            let valid = self.cfg.widgets.contains(key)
+                && unsafe { IsWindow(Some(view.hwnd)).as_bool() }
+                && group_name(key).is_none_or(|name| {
+                    let n = counts.get(name).copied().unwrap_or_default();
+                    self.cfg.collapsed.contains(key)
+                        || self.cfg.sizes.contains_key(key)
+                        || (view.height - config::group_height(n) as f32).abs() < 1.
+                });
+            if !valid {
+                self.panel.hits.remove(&(view.hwnd.0 as usize));
+            }
+            valid
+        });
+        let mut occupied: Vec<_> = self
+            .widgets
+            .values()
+            .filter_map(|s| native::bounds(s.hwnd).ok())
+            .collect();
+        let mut keys = self.cfg.widgets.clone();
+        let mut drop_failed = false;
+        keys.sort_by_key(|k| (!self.cfg.positions.contains_key(k), group_name(k).is_some()));
+        for key in keys {
+            if self.widgets.contains_key(&key) {
+                continue;
+            }
+            let mut count = 0;
+            if let Some(group) = group_name(&key) {
+                if !self.valid_group(group) || (self.icons.is_some() && self.entries.is_empty()) {
+                    continue;
+                }
+                count = counts.get(group).copied().unwrap_or_default();
+            }
+            let Some(rect) = native::widget_bounds(&key, &self.cfg, count, &occupied) else {
+                continue;
+            };
+            let h = native::layer(&key, &self.cfg, Some(rect))?;
+            let mut view = Screen::new(&self.gpu, h).inspect_err(|_| unsafe {
+                let _ = DestroyWindow(h);
+            })?;
+            if group_name(&key).is_some() || key == "custom" {
+                view.drops = file_drop::Registration::new(h).ok();
+                drop_failed |= view.drops.is_none();
+            }
+            self.cfg
+                .positions
+                .insert(key.clone(), (rect.left, rect.top));
+            occupied.push(rect);
+            self.widgets.insert(key, view);
+        }
+        if drop_failed {
+            self.toast("未能为组件启用外部文件拖放", true);
+        }
+        for (key, v) in &self.widgets {
+            unsafe {
+                SetWindowLongPtrW(
+                    v.hwnd,
+                    GWLP_USERDATA,
+                    isize::from(!self.cfg.locked && !self.cfg.collapsed.contains(key)),
+                );
+                let _ = SetLayeredWindowAttributes(
+                    v.hwnd,
+                    COLORREF(0),
+                    (self.cfg.opacity.clamp(50, 100) as f32 * 2.55).round() as u8,
+                    LWA_ALPHA,
+                );
+                let _ = ShowWindow(
+                    v.hwnd,
+                    if self.hidden {
+                        SW_HIDE
+                    } else {
+                        SW_SHOWNOACTIVATE
+                    },
+                );
+            }
+        }
+        self.widget_dirty = true;
+        if let Err(e) = self.sync_icons() {
+            self.toast(&e.to_string(), true);
+        }
+        Ok(())
+    }
+    fn sync_icons(&mut self) -> Result<()> {
+        let active = !self.hidden && self.widgets.keys().any(|k| group_name(k).is_some());
+        if let Some(controller) = self.desktop_icons.as_mut() {
+            controller.sync(self.cfg.desktop_icons.requested(active))?;
+        }
+        Ok(())
+    }
+
+    fn sync_preview(&mut self) -> Result<()> {
+        let id = self.panel.selection.clone().or_else(|| self.current());
+        self.dirty = true;
+        self.widget_dirty = true;
+        if self
+            .live
+            .as_ref()
+            .is_some_and(|b| Some(&b.id) == id.as_ref())
+        {
+            self.preview = None;
+            return Ok(());
+        }
+        let wall = self.walls.iter().find(|w| Some(&w.id) == id.as_ref());
+        if self
+            .preview
+            .as_ref()
+            .is_some_and(|b| b.id == id.as_deref().unwrap_or(""))
+        {
+            return Ok(());
+        }
+        // The existing texture remains usable if a new file cannot be decoded.
+        if let Some(old) = &mut self.preview {
+            old.release_decoder();
+        }
+        self.preview = wall
+            .map(|w| Background::open(&self.gpu, Some(w)))
+            .transpose()?;
+        if let Some(bg) = &self.preview {
+            if matches!(
+                bg.scene_preview,
+                Some(media::ScenePreview::Video | media::ScenePreview::Image)
+            ) && bg.tex.w > 1
+            {
+                // Copy just one small mip on selection, never a full frame per tick.
+                let mip = bg
+                    .tex
+                    .w
+                    .max(bg.tex.h)
+                    .div_ceil(480)
+                    .next_power_of_two()
+                    .ilog2();
+                if let Ok(pixels) = self.gpu.readback(&bg.tex.tex, mip) {
+                    let _ = self.gpu.add_bitmap(bg.id.clone(), &pixels);
+                }
+            }
+        }
+        Ok(())
+    }
+    fn play_local(&mut self, wall: &Wall) -> Result<()> {
+        ensure!(wall.file.is_file(), "壁纸已移动或删除");
+        let mut bg = if self.preview.as_ref().is_some_and(|b| b.id == wall.id) {
+            self.preview.take().unwrap()
+        } else {
+            Background::open(&self.gpu, Some(wall))?
+        };
+        self.player = None;
+        let player = player::Player::new(&self.data, wall, self.cfg.muted)?;
+        bg.pause(false);
+        if player.preparing() {
+            bg.prepare_cache()?;
+        }
+        self.player = Some(player);
+        self.live = Some(bg);
+        self.paused = false;
+        self.cfg.current = Some(wall.id.clone());
+        self.panel.selection = None;
+        self.preview = None;
+        self.draw_player()?;
+        Ok(())
+    }
+    fn draw_player(&mut self) -> Result<()> {
+        if let (Some(p), Some(bg)) = (&mut self.player, &self.live) {
+            p.frame(&self.gpu, bg)?;
+        }
+        Ok(())
+    }
+    fn apply(&mut self, id: &str) -> Result<()> {
+        let wall = self
+            .walls
+            .iter()
+            .find(|w| w.id == id)
+            .context("请刷新壁纸库")?
+            .clone();
+        if matches!(wall.kind, "web" | "scene") {
+            ensure!(self.cfg.extension, "请在设置中打开 Wallpaper Engine 扩展");
+            if let Some(starting) = &mut self.starting {
+                starting.id = wall.id;
+                self.toast("正在启动 Wallpaper Engine…", false);
+                return Ok(());
+            }
+            if !cfg!(test) {
+                self.engine = Engine::find();
+            }
+            if self.engine.running.is_none() {
+                self.starting = Some(self.engine.start(wall.id)?);
+                self.toast("正在启动 Wallpaper Engine…", false);
+                return Ok(());
+            }
+            return self.open_external(&wall);
+        } else {
+            self.starting = None;
+            self.play_local(&wall)?;
+            if matches!(wall.source, "engine" | "workshop") {
+                let local = wall.project.as_ref().unwrap_or(&wall.file);
+                if !self.cfg.imports.contains(local) {
+                    self.cfg.imports.push(local.clone());
+                }
+            }
+            self.toast(
+                if wall.kind == "video" {
+                    "正在直接播放原视频"
+                } else {
+                    "已由 StarDesk 应用到主屏幕"
+                },
+                false,
+            );
+        }
+        self.dirty = true;
+        self.save()
+    }
+    fn open_external(&mut self, wall: &Wall) -> Result<()> {
+        self.engine.send("openWallpaper", Some(wall))?;
+        self.live = None;
+        self.player = None;
+        self.cfg.current = None;
+        self.engine.current = Some(wall.file.clone());
+        self.panel.selection = None;
+        self.paused = false;
+        self.toast("已发送到 Wallpaper Engine", false);
+        self.save()?;
+        self.sync_preview()
+    }
+    fn check_startup(&mut self) -> Result<()> {
+        if let Some(task) = self.starting.take() {
+            if !self.cfg.extension {
+                return Ok(());
+            }
+            if let Some(engine) = task.poll()? {
+                let wall = self
+                    .walls
+                    .iter()
+                    .find(|w| w.id == task.id)
+                    .context("所选项目已移除")?
+                    .clone();
+                self.engine = engine;
+                self.open_external(&wall)?;
+            } else {
+                self.starting = Some(task);
+                self.toast("正在启动 Wallpaper Engine…", false);
+            }
+        }
+        Ok(())
+    }
+    fn reset(&mut self) -> Result<()> {
+        self.starting = None;
+        self.player = None;
+        self.live = None;
+        self.paused = false;
+        self.panel.selection = None;
+        self.cfg.current = None;
+        self.save()?;
+        self.sync_preview()
+    }
+    fn reload(&mut self) -> Result<()> {
+        self.engine = if !cfg!(test) && self.cfg.extension {
+            Engine::find()
+        } else {
+            Engine::default()
+        };
+        self.walls = self.engine.catalogue(&self.ui, &self.cfg.imports);
+        self.panel.selection = None;
+        self.thumbs.requested.clear();
+        self.sync_preview()
+    }
+    fn add_walls(&mut self, dir: bool) -> Result<()> {
+        ensure!(self.importing.is_none(), "正在复制壁纸，请稍候");
+        let files = native::pick(self.main.hwnd, false, dir)?;
+        self.import_walls(files, dir)
+    }
+    fn import_walls(&mut self, mut files: Vec<PathBuf>, dir: bool) -> Result<()> {
+        if files.is_empty() {
+            return Ok(());
+        }
+        ensure!(self.importing.is_none(), "正在复制壁纸，请稍候");
+        if dir {
+            for p in &mut files {
+                p.push("project.json");
+            }
+        }
+        self.importing = Some(imports::start(
+            imports::folder(&self.data)?,
+            files,
+            self.main.hwnd.0 as usize,
+            self.gpu.device.clone(),
+        )?);
+        self.toast("正在导入壁纸到 Wallpapers…", false);
+        Ok(())
+    }
+    fn finish_import(&mut self, batch: imports::Batch) -> Result<()> {
+        let mut first = None;
+        let mut errors = vec![];
+        let mut added = 0;
+        let mut next = self.cfg.clone();
+        for result in batch {
+            match result {
+                Ok(stored) => {
+                    if stored.register(&mut next) {
+                        added += 1
+                    }
+                    first.get_or_insert(stored.wall.id);
+                }
+                Err(e) => errors.push(format!("{e:#}")),
+            }
+        }
+        if let Some(id) = first {
+            if next.current != self.cfg.current && self.player.is_some() {
+                let copy = next
+                    .imports
+                    .iter()
+                    .filter_map(|p| wallpaper::load(p, "import").ok())
+                    .find(|w| Some(&w.id) == next.current.as_ref())
+                    .context("找不到已导入的当前壁纸")?;
+                self.play_local(&copy)?;
+            }
+            next.save(&self.data)?;
+            self.cfg = next;
+            self.reload()?;
+            self.panel.jump(0);
+            self.panel.selection = Some(id);
+            self.sync_preview()?;
+            if added == 0 {
+                self.toast("这张壁纸已保存在 Wallpapers", false);
+            } else {
+                self.toast(
+                    &format!("已导入 {added} 张壁纸，副本保存在 Wallpapers"),
+                    false,
+                );
+            }
+        }
+        if let Some(err) = errors.first() {
+            bail!("{} 个项目未导入。{}", errors.len(), err)
+        }
+        Ok(())
+    }
+    fn valid_group(&self, name: &str) -> bool {
+        apps::has_group(&self.cfg, name)
+    }
+    fn toggle_widget(&mut self, key: &str) -> Result<()> {
+        let old = self.cfg.clone();
+        let hidden = self.hidden;
+        if self.cfg.widgets.iter().any(|k| k == key) {
+            self.cfg.widgets.retain(|k| k != key);
+            if let Some(group) = group_name(key) {
+                self.panel.group_pages.remove(group);
+            }
+        } else {
+            self.cfg.widgets.push(key.to_owned());
+            self.hidden = false;
+        }
+        if let Err(error) = self.widget_sync().and_then(|_| self.save()) {
+            self.cfg = old;
+            self.hidden = hidden;
+            let _ = self.widget_sync();
+            return Err(error);
+        }
+        Ok(())
+    }
+    fn collapse_widget(&mut self, key: &str) -> Result<()> {
+        let hwnd = self.widgets.get(key).context("组件已关闭")?.hwnd;
+        let count = group_name(key).map_or(0, |name| {
+            self.entries.iter().filter(|e| e.group == name).count()
+        });
+        let mut cfg = self.cfg.clone();
+        if !cfg.collapsed.remove(key) {
+            cfg.collapsed.insert(key.into());
+        }
+        let rect = native::widget_bounds(key, &cfg, count, &[]).context("组件已移除")?;
+        let old = native::bounds(hwnd)?;
+        native::resize_widget(hwnd, rect)?;
+        cfg.positions.insert(key.into(), (rect.left, rect.top));
+        cfg.save(&self.data).inspect_err(|_| {
+            let _ = native::resize_widget(hwnd, old);
+        })?;
+        self.cfg = cfg;
+        unsafe {
+            SetWindowLongPtrW(
+                hwnd,
+                GWLP_USERDATA,
+                isize::from(!self.cfg.locked && !self.cfg.collapsed.contains(key)),
+            );
+        }
+        self.panel.hits.remove(&(hwnd.0 as usize));
+        self.widget_dirty = true;
+        Ok(())
+    }
+    fn step_group(&mut self, name: &str, step: i32) {
+        let key = group_key(name);
+        if self.cfg.collapsed.contains(&key) {
+            return;
+        }
+        let count = self.entries.iter().filter(|e| e.group == name).count();
+        let capacity = self.widgets.get(&key).map_or(GROUP_PAGE, |s| {
+            config::group_grid(s.width, s.height, count).1
+        });
+        let max = count.div_ceil(capacity).saturating_sub(1);
+        let page = self.panel.group_pages.entry(name.to_owned()).or_default();
+        *page = page.saturating_add_signed(step as isize).min(max);
+        self.widget_dirty = true;
+    }
+    fn app_action(&mut self, cmd: &str, id: &str, group: &str) -> Result<()> {
+        match cmd {
+            "addFiles" | "addFolder" => {
+                ensure!(group.is_empty() || self.valid_group(group), "分组无效");
+                let files = native::pick(self.main.hwnd, true, cmd == "addFolder")?;
+                if files.is_empty() {
+                    return Ok(());
+                }
+                for p in files {
+                    let id = wallpaper::key(&p);
+                    if !self.entries.iter().any(|e| e.id == id) && !self.cfg.additions.contains(&p)
+                    {
+                        self.cfg.additions.push(p)
+                    }
+                    if !group.is_empty() {
+                        self.cfg.assignments.insert(id, group.into());
+                    }
+                }
+            }
+            "group" => {
+                let name = group.trim();
+                group_edit::validate(&self.cfg, None, name)?;
+                self.cfg.groups.push(name.into());
+            }
+            "deleteGroup" => {
+                ensure!(
+                    self.cfg.groups.iter().any(|n| n == group),
+                    "只能删除自建分组"
+                );
+                let key = group_key(group);
+                self.cfg.widgets.retain(|k| k != &key);
+                self.cfg.custom_layout.retain(|tile| tile.key != key);
+                self.cfg.positions.remove(&key);
+                self.cfg.sizes.remove(&key);
+                self.cfg.collapsed.remove(&key);
+                self.cfg.groups.retain(|n| n != group);
+                self.cfg.group_styles.remove(group);
+                self.cfg.assignments.retain(|_, v| v != group);
+            }
+            "assign" => {
+                ensure!(self.entries.iter().any(|e| e.id == id), "找不到这个图标");
+                if group.is_empty() {
+                    self.cfg.assignments.remove(id);
+                } else {
+                    ensure!(self.valid_group(group), "找不到这个分组");
+                    self.cfg.assignments.insert(id.into(), group.into());
+                }
+            }
+            "forget" => {
+                self.cfg.additions.retain(|p| wallpaper::key(p) != id);
+                self.cfg.assignments.remove(id);
+            }
+            "rescan" => {}
+            _ => bail!("未知的分组操作"),
+        }
+        self.regroup();
+        self.widget_sync()?;
+        self.save()?;
+        if matches!(cmd, "rescan" | "addFiles" | "addFolder" | "forget") {
+            self.scan();
+        }
+        Ok(())
+    }
+
+    fn change_page(&mut self, page: usize) -> Result<()> {
+        if !view::page_enabled(page, &self.cfg) {
+            return Ok(());
+        }
+        if page == view::SETTINGS {
+            self.autostart
+                .begin(self.main.hwnd, autostart::Request::Check);
+        }
+        self.editor = None;
+        self.dirty = true;
+        let selected = self.panel.selection.is_some();
+        self.panel.navigate(page, Instant::now());
+        if self.panel.selection.is_none()
+            && (selected || (self.preview.is_none() && self.live.is_none()))
+        {
+            self.sync_preview()?;
+        }
+        Ok(())
+    }
+    fn edit(&mut self, h: HWND, hit: &Hit) -> Result<()> {
+        let mut r = hit.area;
+        let text = match hit.name {
+            "note" => self.cfg.note.as_str(),
+            "group" => &self.panel.new_group,
+            _ => {
+                r = [r[0] + 35., r[1] + 8., r[2] - 52., 24.];
+                &self.panel.query
+            }
+        };
+        self.editor = Some(native::Editor::new(h, hit.name, r, text)?);
+        Ok(())
+    }
+    fn edited(&mut self) -> Result<()> {
+        if let Some(e) = &self.editor {
+            let value = e.text();
+            match e.kind {
+                "note" => {
+                    self.cfg.note = value;
+                    self.widget_dirty = true;
+                    self.save()?;
+                }
+                "group" => self.panel.new_group = value,
+                _ => {
+                    self.panel.query = value;
+                    self.panel.reset_scroll();
+                }
+            }
+            self.dirty = true;
+        }
+        Ok(())
+    }
+    fn board_viewport(&mut self, h: HWND) -> &mut dashboard::Viewport {
+        if h != self.main.hwnd {
+            &mut self.panel.desktop_board
+        } else if self.panel.modal.is_some() {
+            &mut self.panel.board.viewport
+        } else {
+            &mut self.panel.preview_board
+        }
+    }
+
+    fn action(&mut self, h: HWND, hit: Hit) -> Result<bool> {
+        let id = hit.id.as_str();
+        let name = hit.name;
+        self.dirty = true;
+        let main = self.main.hwnd;
+        match name {
+            "min" => unsafe {
+                let _ = ShowWindow(main, SW_MINIMIZE);
+            },
+            "max" => unsafe {
+                let _ = ShowWindow(
+                    main,
+                    if IsZoomed(main).as_bool() {
+                        SW_RESTORE
+                    } else {
+                        SW_MAXIMIZE
+                    },
+                );
+            },
+            "close" if h != main => {
+                if let Some((key, _)) = self.widgets.iter().find(|(_, s)| s.hwnd == h) {
+                    self.toggle_widget(&key.clone())?;
+                }
+            }
+            "close" if self.cfg.tray && self.in_tray => unsafe {
+                let _ = ShowWindow(main, SW_HIDE);
+            },
+            "close" | "quit" => return Ok(false),
+            "nav" => self.change_page(id.parse()?)?,
+            "update" => {
+                use config::UpdateSource;
+                match id {
+                    "show" => {
+                        self.panel.modal = Some(("updates", String::new()));
+                        self.panel.toast = None;
+                    }
+                    "autoCheck" => {
+                        let mut cfg = self.cfg.clone();
+                        cfg.auto_update_check = !cfg.auto_update_check;
+                        cfg.save(&self.data)?;
+                        self.cfg = cfg;
+                    }
+                    "cancel" => self.updates.cancel(),
+                    "reveal" => {
+                        if let update::State::Ready(path) = &self.updates.state {
+                            if let Err(e) = shell_menu::reveal(path) {
+                                self.updates.state = update::State::Error(e.to_string());
+                            }
+                        }
+                    }
+                    "check" | "download" => {
+                        let dest = (id == "download").then(|| self.data.join("Updates"));
+                        self.updates
+                            .start(main.0 as usize, self.cfg.update_source, dest);
+                    }
+                    "auto" | "mainland" | "github" if !self.updates.busy() => {
+                        let mut cfg = self.cfg.clone();
+                        cfg.update_source = match id {
+                            "mainland" => UpdateSource::Mainland,
+                            "github" => UpdateSource::GitHub,
+                            _ => UpdateSource::Auto,
+                        };
+                        if cfg.update_source != self.cfg.update_source {
+                            cfg.save(&self.data)?;
+                            self.cfg = cfg;
+                            self.updates.route = None;
+                            self.updates.fallback = false;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "manage" => {
+                self.change_page(1)?;
+                native::show(main);
+            }
+            "editCard" => {
+                if h != main {
+                    self.change_page(1)?;
+                    native::show(main);
+                }
+                self.panel.board = dashboard::Editor::open(&self.cfg.custom_layout);
+                self.panel.group_scroll = 0.;
+                self.panel.modal = Some(("editCard", String::new()));
+                self.panel.toast = None;
+            }
+            "toggleTile" => self.panel.board.toggle(id),
+            "monitorTemplate" | "clearBoard" => {
+                self.panel.board = if name == "monitorTemplate" {
+                    dashboard::Editor::from_monitor(&self.sensor.stats)
+                } else {
+                    dashboard::Editor::default()
+                };
+                self.panel.group_scroll = 0.;
+            }
+            "saveBoard" => {
+                let draft = &self.panel.board;
+                ensure!(dashboard::valid(&draft.tiles), "组件位置无效，请重新调整");
+                let mut next = self.cfg.clone();
+                next.custom_layout.clone_from(&draft.tiles);
+                next.save(&self.data)?;
+                self.cfg = next;
+                self.panel.board = dashboard::Editor::default();
+                self.panel.desktop_board = dashboard::Viewport::default();
+                self.panel.preview_board = dashboard::Viewport::default();
+                self.panel.tile_pages.clear();
+                self.panel.modal = None;
+                self.widget_dirty = true;
+                self.toast(
+                    if self.cfg.custom_layout.is_empty() {
+                        "自定义卡片已清空"
+                    } else if self.widgets.contains_key("custom") {
+                        "自定义卡片已保存"
+                    } else {
+                        "卡片已保存，打开右上角开关可放到桌面"
+                    },
+                    false,
+                );
+            }
+            "scrollBoard" => {
+                self.board_viewport(h).step(id.parse()?);
+                self.pointer_dirty.insert(h.0 as usize);
+            }
+            "tilePrev" | "tileNext" => {
+                let page = self.panel.tile_pages.entry(id.into()).or_default();
+                *page = page.saturating_add_signed(if name == "tileNext" { 1 } else { -1 });
+                self.widget_dirty = true;
+            }
+            "search" | "note" | "group" => self.edit(h, &hit)?,
+            "editGroup" => self.open_group_editor(h, &hit)?,
+            "collapse" => self.collapse_widget(id)?,
+            "select" => {
+                if self.starting.as_ref().is_some_and(|s| s.id != id) {
+                    self.starting = None;
+                }
+                self.panel.expanded = false;
+                self.panel.selection = if self.current().as_deref() == Some(id) {
+                    None
+                } else {
+                    Some(id.into())
+                };
+                self.panel.manual_pause = false;
+                if let Err(e) = self.sync_preview() {
+                    self.panel.selection = None;
+                    self.sync_preview()?;
+                    return Err(e);
+                }
+            }
+            "back" => {
+                self.starting = None;
+                self.panel.selection = None;
+                self.panel.manual_pause = false;
+                self.sync_preview()?;
+            }
+            "filter" => {
+                self.panel.filter = id.parse()?;
+                self.panel.reset_scroll();
+            }
+            "expand" => {
+                self.panel.expanded = !self.panel.expanded;
+                self.panel.reset_scroll();
+            }
+            "full" => self.panel.full = !self.panel.full,
+            "apply" => self.apply(id)?,
+            "reset" => self.reset()?,
+            "pause" => {
+                if self.panel.selection.is_some() {
+                    self.panel.manual_pause = !self.panel.manual_pause;
+                } else {
+                    if self.live.is_none() && self.engine.running.is_some() {
+                        self.engine
+                            .send(if self.paused { "play" } else { "pause" }, None)?;
+                    }
+                    self.paused = !self.paused;
+                    if let Some(p) = &mut self.player {
+                        p.command(if self.paused { b'p' } else { b'r' });
+                    }
+                    if let Some(v) = &mut self.live {
+                        v.pause(self.paused);
+                    }
+                }
+            }
+            "favorite" => {
+                if self.cfg.favorites.iter().any(|x| x == id) {
+                    self.cfg.favorites.retain(|x| x != id);
+                } else {
+                    self.cfg.favorites.push(id.into());
+                }
+                self.save()?;
+            }
+            "import" | "add" | "newGroup" | "assign" | "deleteGroup" | "forgetWall" => {
+                self.panel.modal = Some((name, id.into()));
+                self.panel.new_group.clear();
+                if name == "assign" {
+                    self.panel.group_scroll = 0.;
+                }
+            }
+            "pickWall" | "pickProject" => {
+                self.panel.modal = None;
+                self.add_walls(name == "pickProject")?;
+            }
+            "dismiss" => {
+                self.panel.modal = None;
+                self.panel.board = dashboard::Editor::default();
+            }
+            "confirm" => {
+                let key = self
+                    .panel
+                    .modal
+                    .take()
+                    .filter(|(_, target)| target == id)
+                    .map(|x| x.0);
+                if key == Some("deleteGroup") {
+                    self.app_action("deleteGroup", "", id)?;
+                } else if key == Some("forgetWall") {
+                    self.forget_wall(id)?;
+                }
+            }
+            "create" => {
+                self.app_action("group", "", &self.panel.new_group.clone())?;
+                self.panel.modal = None;
+                self.panel.reset_scroll();
+            }
+            "moveTo" => {
+                if let Some((_, item)) = self.panel.modal.take() {
+                    self.app_action("assign", &item, id)?;
+                }
+            }
+            "addFolder" | "addFiles" | "rescan" | "forget" => {
+                self.panel.modal = None;
+                self.app_action(name, id, if name.starts_with("add") { id } else { "" })?;
+                if name == "rescan" {
+                    self.toast("正在扫描桌面，手动分组会保留", false);
+                }
+            }
+            "launch" | "tileLaunch" => apps::launch(
+                self.entries
+                    .iter()
+                    .find(|e| e.id == id)
+                    .context("应用已移走")?,
+            )?,
+            "refresh" => {
+                self.reload()?;
+                self.toast("已刷新壁纸和扩展状态", false);
+            }
+            "widget" => {
+                ensure!(WIDGETS.iter().any(|w| w.0 == id), "未知的组件");
+                self.toggle_widget(id)?;
+            }
+            "pinGroup" => {
+                ensure!(self.valid_group(id), "分组已移除");
+                self.toggle_widget(&group_key(id))?;
+                if h == main && self.panel.modal.is_none() && self.panel.page == 2 {
+                    self.toast(
+                        &format!(
+                            "{}{}",
+                            self.cfg.group_label(id),
+                            if self.cfg.pinned(id) {
+                                "已放到桌面"
+                            } else {
+                                "已从桌面收起"
+                            }
+                        ),
+                        false,
+                    );
+                }
+            }
+            "pickGroups" => {
+                if h != main {
+                    self.change_page(1)?;
+                    native::show(main);
+                }
+                self.panel.modal = Some(("pickGroups", String::new()));
+                self.panel.group_scroll = 0.;
+            }
+            "groupPrev" | "groupNext" => {
+                self.step_group(id, if name == "groupPrev" { -1 } else { 1 })
+            }
+            "toggleAll" => {
+                self.hidden = !self.hidden;
+                self.widget_sync()?;
+            }
+            "resetWidgets" => {
+                self.cfg.positions.clear();
+                self.cfg.sizes.clear();
+                self.cfg.collapsed.clear();
+                self.panel.group_pages.clear();
+                for view in self.widgets.values() {
+                    self.panel.hits.remove(&(view.hwnd.0 as usize));
+                }
+                self.widgets.clear();
+                self.widget_sync()?;
+                self.save()?;
+            }
+            "autostart" => {
+                use autostart::Request;
+                use config::StartupLevel;
+                if self.autostart.busy() {
+                    return Ok(true);
+                }
+                let active = self.autostart.status.active;
+                let request = match id {
+                    "check" => Request::Check,
+                    "toggle" if active.is_some() => Request::Change(None),
+                    "toggle" => Request::Change(Some(self.cfg.startup_level)),
+                    "highest" | "normal" => {
+                        let level = if id == "highest" {
+                            StartupLevel::Highest
+                        } else {
+                            StartupLevel::Normal
+                        };
+                        if active.is_none() {
+                            let mut next = self.cfg.clone();
+                            next.startup_level = level;
+                            next.save(&self.data)?;
+                            self.cfg = next;
+                            return Ok(true);
+                        }
+                        if active == Some(level) && !self.autostart.status.moved {
+                            return Ok(true);
+                        }
+                        Request::Change(Some(level))
+                    }
+                    _ => return Ok(true),
+                };
+                self.autostart.begin(main, request);
+            }
+            "menuStyle" => {
+                use config::MenuStyle;
+                let mut next = self.cfg.clone();
+                next.menu_style = match id {
+                    "classic" => MenuStyle::Classic,
+                    "compact" => MenuStyle::Compact,
+                    _ => MenuStyle::Auto,
+                };
+                next.save(&self.data)?;
+                self.cfg = next;
+            }
+            "desktopIcons" => {
+                use config::IconMode;
+                let previous = self.cfg.desktop_icons;
+                self.cfg.desktop_icons = match id {
+                    "hide" => IconMode::Hide,
+                    "show" => IconMode::Show,
+                    _ => IconMode::Auto,
+                };
+                if let Some(c) = self.desktop_icons.as_mut() {
+                    c.invalidate();
+                }
+                if let Err(err) = self.sync_icons().and_then(|_| self.save()) {
+                    self.cfg.desktop_icons = previous;
+                    if let Some(c) = self.desktop_icons.as_mut() {
+                        c.invalidate();
+                    }
+                    let _ = self.sync_icons();
+                    return Err(err);
+                }
+            }
+            "option" | "mute" | "lock" | "opacity" => {
+                let opt = match name {
+                    "mute" => "muted",
+                    "lock" => "locked",
+                    "opacity" => "opacity",
+                    _ => id,
+                };
+                match opt {
+                    "glass" => {
+                        self.cfg.glass = !self.cfg.glass;
+                        self.acrylic = native::acrylic(main, self.cfg.glass);
+                    }
+                    "follow" => self.cfg.follow = !self.cfg.follow,
+                    "system_accent" => {
+                        if self.cfg.system_accent {
+                            self.accent.restore()?;
+                        }
+                        self.cfg.system_accent = !self.cfg.system_accent;
+                    }
+                    "tray" => self.cfg.tray = !self.cfg.tray,
+                    "locked" => {
+                        self.cfg.locked = !self.cfg.locked;
+                        self.cursor = None;
+                        self.widget_sync()?;
+                    }
+                    "auto_scan" => self.cfg.auto_scan = !self.cfg.auto_scan,
+                    "extension" => {
+                        self.cfg.extension = !self.cfg.extension;
+                        self.starting = None;
+                        if !view::page_enabled(self.panel.target(), &self.cfg) {
+                            self.panel.jump(0);
+                        }
+                        self.reload()?;
+                    }
+                    "muted" => {
+                        self.cfg.muted = !self.cfg.muted;
+                        if let Some(p) = &mut self.player {
+                            p.command(if self.cfg.muted { b'm' } else { b's' });
+                        }
+                    }
+                    "opacity" => {
+                        self.cfg.opacity =
+                            (self.cfg.opacity as i32 + id.parse::<i32>()?).clamp(50, 100) as u8;
+                        self.widget_sync()?;
+                    }
+                    _ => {}
+                }
+                self.widget_dirty = true;
+                self.save()?;
+            }
+            "month" => {
+                self.panel.month = (self.panel.month + id.parse::<i32>()?).clamp(-1200, 1200);
+                self.widget_dirty = true;
+            }
+            "diskPage" => {
+                if h == main {
+                    self.panel.preview_disks.step(id.parse()?);
+                } else {
+                    self.panel.desktop_disks.step(id.parse()?);
+                    self.pointer_dirty.insert(h.0 as usize);
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+    fn forget_wall(&mut self, id: &str) -> Result<()> {
+        let wall = self
+            .walls
+            .iter()
+            .find(|w| w.id == id && w.source == "import")
+            .context("请刷新壁纸库")?;
+        let project = wall.project.as_deref().map(wallpaper::key);
+        let mut next = self.cfg.clone();
+        next.imports.retain(|file| {
+            let key = wallpaper::key(file);
+            key != id && Some(&key) != project.as_ref()
+        });
+        next.favorites.retain(|v| v != id);
+        let playing = next.current.as_deref() == Some(id);
+        if playing {
+            next.current = None;
+        }
+        next.save(&self.data)?;
+        self.cfg = next;
+        if playing {
+            self.player = None;
+            self.live = None;
+            self.paused = false;
+        }
+        if self.starting.as_ref().is_some_and(|s| s.id == id) {
+            self.starting = None;
+        }
+        if self.panel.selection.as_deref() == Some(id) {
+            self.panel.selection = None;
+            self.panel.manual_pause = false;
+        }
+        self.walls.retain(|w| w.id != id);
+        self.thumbs.requested.remove(id);
+        self.gpu.images.remove(id);
+        self.sync_preview()?;
+        self.toast("已从壁纸库删除，文件已保留", false);
+        Ok(())
+    }
+    fn handle(&mut self, h: HWND, v: Value) -> Result<bool> {
+        let name = v["cmd"].as_str().unwrap_or("");
+        let main = self.main.hwnd;
+        let point = [
+            v["x"].as_f64().unwrap_or_default() as f32,
+            v["y"].as_f64().unwrap_or_default() as f32,
+        ];
+        if self
+            .group_editor
+            .as_ref()
+            .is_some_and(|e| e.screen.hwnd == h)
+        {
+            self.group_editor_event(name, point)?;
+            return Ok(true);
+        }
+        match name {
+            "fileHover" => {
+                if let Some(id) = v["id"].as_str() {
+                    self.set_file_hover(Some((h, id.to_owned())));
+                } else if self
+                    .panel
+                    .file_hover
+                    .as_ref()
+                    .is_some_and(|(old, _)| *old == h)
+                {
+                    self.set_file_hover(None);
+                }
+            }
+            "openFiles" => {
+                let id = v["id"].as_str().context("未找到目标应用")?;
+                let paths = v["files"]
+                    .as_array()
+                    .context("无法读取文件列表，请分批拖入本地文件")?;
+                let files: Vec<_> = paths
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .map(PathBuf::from)
+                    .collect();
+                self.open_dropped_files(id, &files)?;
+            }
+            "pointer" | "up"
+                if self
+                    .pressed
+                    .as_ref()
+                    .is_some_and(|(hit, _)| hit.name == "boardTrack") =>
+            {
+                self.board_viewport(h).scrub(point[1], false);
+                if name == "up" {
+                    self.pressed = None;
+                }
+                self.dirty |= h == main;
+                self.pointer_dirty.insert(h.0 as usize);
+            }
+            "context" => {
+                if self.shell_menu.is_some()
+                    || self.panel.icon_press.is_some()
+                    || self.cursor.is_some()
+                    || self.pressed.is_some()
+                    || self.panel.drag.is_some()
+                {
+                    return Ok(true);
+                }
+                let hit = self.panel.hit(h, point);
+                let extended = unsafe { GetKeyState(VK_SHIFT.0 as i32) < 0 };
+                if let Some(id) = self.panel.wallpaper_at(h, point).filter(|_| h == main) {
+                    let wall = self
+                        .walls
+                        .iter()
+                        .find(|w| w.id == id)
+                        .context("请刷新壁纸库")?;
+                    let style = if extended {
+                        config::MenuStyle::Classic
+                    } else {
+                        self.cfg.menu_style
+                    };
+                    self.panel.goal = self.panel.scroll;
+                    self.shell_menu = Some(shell_menu::wallpaper(
+                        main,
+                        icon_drag::screen_point(h, &v, point)?,
+                        wall.clone(),
+                        self.current().as_ref() == Some(&wall.id),
+                        self.cfg.favorites.contains(&wall.id),
+                        style,
+                    )?);
+                } else if matches!(hit.name, "launch" | "assign" | "tileLaunch") {
+                    let entry = self
+                        .entries
+                        .iter()
+                        .find(|e| e.id == hit.id)
+                        .context("图标已移走")?;
+                    let at = icon_drag::screen_point(h, &v, point)?;
+                    self.shell_menu = Some(shell_menu::open(
+                        main,
+                        h,
+                        entry.path.clone(),
+                        at,
+                        extended,
+                        self.cfg.menu_style,
+                    )?);
+                    if h != main {
+                        self.hover_widget(h, Some(point));
+                    }
+                }
+            }
+            "leave" => {
+                if h == main {
+                    self.panel.mouse = [-400.; 2];
+                    self.dirty = true;
+                } else {
+                    self.hover_widget(h, None);
+                }
+            }
+            "paint" | "resize" | "active" if h == main => {
+                if name == "active" && self.panel.target() == view::SETTINGS {
+                    self.autostart.begin(main, autostart::Request::Check);
+                }
+                self.visible = unsafe { IsWindowVisible(h).as_bool() && !IsIconic(h).as_bool() };
+                self.main.wake();
+                self.dirty = true;
+                if name == "resize" {
+                    self.editor = None;
+                    self.panel.board.finish(true);
+                }
+            }
+            "paint" | "resize" | "active" => {
+                if self.drag_preview.as_ref().is_some_and(|s| s.hwnd == h) {
+                    if let Some(press) = &mut self.panel.icon_press {
+                        press.repaint = true;
+                    }
+                } else {
+                    self.pointer_dirty.insert(h.0 as usize);
+                }
+            }
+            "display" | "taskbar" => {
+                self.main.wake();
+                self.dirty = true;
+                if name == "taskbar" {
+                    if let Some(c) = self.desktop_icons.as_mut() {
+                        c.invalidate();
+                    }
+                    self.in_tray = native::tray(main, true);
+                }
+                self.widget_sync()?;
+            }
+            "background" if self.live.is_none() => self.reload()?,
+            "tick" => {
+                self.check_startup()?;
+                self.ticks += 1;
+                self.widget_dirty = true;
+                self.dirty |= self.panel.page == 1 || self.panel.toast.is_some();
+                if self.ticks.is_multiple_of(3) {
+                    if self.cfg.auto_scan && self.desktop_stamp != apps::desktop_stamp() {
+                        self.scan();
+                    }
+                    if !cfg!(test) && self.cfg.extension && self.starting.is_none() {
+                        let now = Engine::find();
+                        if now.current != self.engine.current || now.running != self.engine.running
+                        {
+                            self.engine = now;
+                            self.walls = self.engine.catalogue(&self.ui, &self.cfg.imports);
+                            if self.live.is_none() {
+                                self.paused = false;
+                            }
+                            self.thumbs.requested.clear();
+                            self.sync_preview()?;
+                        }
+                    }
+                    if self.widgets.len() < self.cfg.widgets.len()
+                        || self
+                            .widgets
+                            .values()
+                            .any(|v| unsafe { !IsWindow(Some(v.hwnd)).as_bool() })
+                    {
+                        self.widget_sync()?;
+                    }
+                }
+            }
+            "edited" => self.edited()?,
+            "down" | "double" => {
+                let hit = self.panel.hit(h, point);
+                if self.editor.is_some() {
+                    self.edited()?;
+                    self.editor = None;
+                }
+                if hit.name == "boardTrack" {
+                    self.board_viewport(h).scrub(point[1], true);
+                    self.pressed = Some((hit, point));
+                    self.dirty |= h == main;
+                    self.pointer_dirty.insert(h.0 as usize);
+                    return Ok(true);
+                }
+                if h == main {
+                    self.panel.mouse = point;
+                    if matches!(hit.name, "moveTile" | "sizeTile") {
+                        self.panel
+                            .board
+                            .start(hit.id.parse()?, point, hit.name == "sizeTile");
+                        self.pressed = None;
+                        self.dirty = true;
+                        return Ok(true);
+                    }
+                    if hit.name == "scrollbar" {
+                        self.panel.press_scrollbar(&hit, point[1]);
+                        self.pressed = None;
+                        self.dirty = true;
+                        return Ok(true);
+                    }
+                } else if let Some((key, _)) = self.widgets.iter().find(|(_, s)| s.hwnd == h) {
+                    let old_size = self.cfg.sizes.get(key).copied();
+                    let old_page =
+                        group_name(key).and_then(|name| self.panel.group_pages.get(name).copied());
+                    let collapsed = self.cfg.collapsed.contains(key);
+                    self.hover_widget(h, Some(point));
+                    let bounds = native::bounds(h)?;
+                    let start = icon_drag::screen_point(h, &v, point)?;
+                    let edges = if collapsed {
+                        native::Edges::default()
+                    } else {
+                        native::Edges::at(bounds, start)
+                    };
+                    if !self.cfg.locked
+                        && (edges != native::Edges::default()
+                            || matches!(hit.name, "moveStart" | "editGroup"))
+                    {
+                        self.cursor = Some(WidgetDrag {
+                            hwnd: h,
+                            start,
+                            bounds,
+                            edges,
+                            click: (hit.name == "editGroup" && edges == native::Edges::default())
+                                .then_some(hit),
+                            guides: None,
+                            old_size,
+                            old_page,
+                        });
+                        self.pressed = None;
+                        return Ok(true);
+                    }
+                    if matches!(hit.name, "launch" | "tileLaunch") {
+                        self.press_icon(h, hit.id, start);
+                        return Ok(true);
+                    }
+                }
+                if hit.name == "drag" {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                    if name == "double" {
+                        return self.action(
+                            h,
+                            Hit {
+                                name: "max",
+                                ..Default::default()
+                            },
+                        );
+                    }
+                    unsafe {
+                        PostMessageW(
+                            Some(main),
+                            WM_NCLBUTTONDOWN,
+                            WPARAM(HTCAPTION as usize),
+                            LPARAM(GetMessagePos() as isize),
+                        )?;
+                    }
+                } else {
+                    self.pressed = Some((hit, point));
+                }
+            }
+            "pointer" => {
+                if h == main {
+                    if point != self.panel.mouse {
+                        self.dirty = true;
+                    }
+                    self.panel.mouse = point;
+                    if self.panel.board.motion(point) {
+                        self.dirty = true;
+                        return Ok(true);
+                    }
+                    if !cfg!(test) && self.panel.modal.as_ref().is_some_and(|m| m.0 == "editCard") {
+                        let cursor = match self.panel.hit(h, point).name {
+                            "moveTile" => IDC_SIZEALL,
+                            "sizeTile" => IDC_SIZENWSE,
+                            "toggleTile" => IDC_HAND,
+                            _ => IDC_ARROW,
+                        };
+                        unsafe {
+                            SetCursor(LoadCursorW(None, cursor).ok());
+                        }
+                    }
+                    if self.panel.drag_scrollbar(point[1]) {
+                        self.dirty = true;
+                        return Ok(true);
+                    }
+                    if let Some((hit, down)) = &self.pressed {
+                        if self.panel.page == 2
+                            && self.panel.drag.is_none()
+                            && hit.name == "launch"
+                            && ((point[0] - down[0]).abs() + (point[1] - down[1]).abs() > 7.)
+                        {
+                            self.panel.drag = Some(hit.id.clone());
+                        }
+                    }
+                    if let Some(id) = &self.panel.drag {
+                        self.set_file_hover(self.organizer_target(id, point));
+                    }
+                } else {
+                    self.hover_widget(h, Some(point));
+                    if self.panel.icon_press.is_some() {
+                        self.track_icon(icon_drag::screen_point(h, &v, point)?);
+                        return Ok(true);
+                    }
+                    if let Some(drag) = self
+                        .cursor
+                        .as_mut()
+                        .filter(|d| d.hwnd == h && !self.cfg.locked)
+                    {
+                        let pt = icon_drag::screen_point(h, &v, point)?;
+                        if let Some((key, _)) = self.widgets.iter().find(|(_, s)| s.hwnd == h) {
+                            let delta = (pt.x - drag.start.x, pt.y - drag.start.y);
+                            if drag.guides.is_none() {
+                                if delta.0.abs().max(delta.1.abs())
+                                    < (3. * native::scale()).round() as i32
+                                {
+                                    return Ok(true);
+                                }
+                                drag.click = None;
+                                drag.guides = Some(guides::Guides::new(
+                                    self.widgets
+                                        .values()
+                                        .filter(|s| s.hwnd != h)
+                                        .filter_map(|s| native::bounds(s.hwnd).ok())
+                                        .collect(),
+                                ));
+                            }
+                            let delta = drag.guides.as_mut().unwrap().align(
+                                drag.bounds,
+                                drag.edges,
+                                delta,
+                                key,
+                                v["free"].as_bool().unwrap_or(false),
+                            );
+                            let pos = if drag.edges == native::Edges::default() {
+                                native::place(
+                                    h,
+                                    drag.bounds.left + delta.0,
+                                    drag.bounds.top + delta.1,
+                                )?
+                            } else {
+                                let r = drag.edges.resize(drag.bounds, delta, key);
+                                if native::bounds(h)? != r {
+                                    let size = native::resize_widget(h, r)?;
+                                    self.cfg.sizes.insert(key.clone(), size);
+                                    if let Some(name) = group_name(key) {
+                                        self.panel.group_pages.remove(name);
+                                    }
+                                }
+                                if let Some(id) = drag.edges.cursor() {
+                                    unsafe {
+                                        SetCursor(LoadCursorW(None, id).ok());
+                                    }
+                                }
+                                (r.left, r.top)
+                            };
+                            self.cfg.positions.insert(key.clone(), pos);
+                            self.pointer_dirty.insert(h.0 as usize);
+                        }
+                    }
+                }
+            }
+            "cancelDrag" => {
+                if h == main {
+                    self.dirty |= self.panel.board.finish(true);
+                    if self.panel.drag.take().is_some() {
+                        self.set_file_hover(None);
+                        self.dirty = true;
+                    }
+                }
+                if self
+                    .panel
+                    .icon_press
+                    .as_ref()
+                    .is_some_and(|p| p.source == h)
+                {
+                    self.cancel_icon();
+                }
+                self.dirty |= self.panel.release_scrollbar();
+                if self.cursor.take().is_some_and(|d| d.guides.is_some()) {
+                    self.save()?;
+                }
+                self.pressed = None;
+            }
+            "up" => {
+                if h == main && self.panel.board.dragging() {
+                    self.panel.board.motion(point);
+                    self.panel.board.finish(false);
+                    self.dirty = true;
+                    return Ok(true);
+                }
+                if self.panel.icon_press.is_some() {
+                    self.finish_icon(h, icon_drag::screen_point(h, &v, point)?, point)?;
+                    return Ok(true);
+                }
+                if h == main && self.panel.drag_scrollbar(point[1]) {
+                    self.panel.release_scrollbar();
+                    self.dirty = true;
+                    return Ok(true);
+                }
+                if let Some(drag) = self.cursor.take() {
+                    self.pressed = None;
+                    if let Some(hit) = drag
+                        .click
+                        .filter(|hit| drag.hwnd == h && view::contains(hit.area, point))
+                    {
+                        self.action(h, hit)?;
+                    } else if drag.guides.is_some() {
+                        self.save()?;
+                    }
+                    return Ok(true);
+                }
+                if let Some(id) = self.panel.drag.take() {
+                    self.pressed = None;
+                    self.dirty = true;
+                    self.set_file_hover(None);
+                    if let Some((_, app)) = self.organizer_target(&id, point) {
+                        self.open_dragged_item(&id, &app)?;
+                        return Ok(true);
+                    }
+                    let group = self
+                        .panel
+                        .hits
+                        .get(&(h.0 as usize))
+                        .and_then(|list| {
+                            list.iter().find(|target| {
+                                target.name == "drop" && view::contains(target.area, point)
+                            })
+                        })
+                        .map(|hit| hit.id.clone());
+                    if let Some(group) = group {
+                        self.app_action("assign", &id, &group)?;
+                    }
+                } else if let Some((hit, _)) = self.pressed.take() {
+                    if view::contains(hit.area, point) {
+                        return self.action(h, hit);
+                    }
+                }
+            }
+            "wheel" => {
+                let delta = -(v["amount"].as_i64().unwrap_or_default() as f32) / 120.;
+                if self.editor.as_ref().is_some_and(|e| e.kind == "note") {
+                    self.edited()?;
+                    self.editor = None;
+                }
+                if h == main {
+                    self.panel.wheel(delta);
+                    self.dirty = true;
+                } else if self.widgets.get("system").is_some_and(|s| s.hwnd == h)
+                    && !self.cfg.collapsed.contains("system")
+                {
+                    self.panel.desktop_disks.step(delta.signum() as i32);
+                    self.pointer_dirty.insert(h.0 as usize);
+                } else if self.widgets.get("custom").is_some_and(|s| s.hwnd == h)
+                    && !self.cfg.collapsed.contains("custom")
+                {
+                    self.panel.desktop_board.step(delta.signum() as i32);
+                    self.pointer_dirty.insert(h.0 as usize);
+                } else if let Some(group) = self
+                    .widgets
+                    .iter()
+                    .find(|(_, s)| s.hwnd == h)
+                    .and_then(|(key, _)| group_name(key))
+                    .map(str::to_owned)
+                {
+                    self.step_group(&group, delta.signum() as i32);
+                }
+            }
+            "close" | "quit" | "toggleAll" => {
+                return self.action(
+                    h,
+                    Hit {
+                        name: match name {
+                            "close" => "close",
+                            "quit" => "quit",
+                            _ => "toggleAll",
+                        },
+                        ..Default::default()
+                    },
+                )
+            }
+            _ => {}
+        }
+        Ok(true)
+    }
+
+    fn player_failed(&mut self, cause: anyhow::Error) {
+        // One fallback only. A device that cannot create a desktop swap chain
+        // can still use the manager's decoder and the compatibility stream.
+        if self.player.as_ref().is_some_and(|p| p.direct) {
+            if let Err(error) = self.play_compatible() {
+                self.player_failed(error);
+            }
+            return;
+        }
+        let message = match self.reset() {
+            Ok(()) => cause.to_string(),
+            Err(e) => format!("{cause}，{e}"),
+        };
+        self.toast(&message, true);
+    }
+
+    fn play_compatible(&mut self) -> Result<()> {
+        self.player = None;
+        let live = self.live.as_mut().context("当前壁纸已移除")?;
+        let wall = self
+            .walls
+            .iter()
+            .find(|w| w.id == live.id)
+            .context("壁纸已移除")?;
+        let mut player = player::Player::start(&self.data, wall, self.cfg.muted, false)?;
+        if player.preparing() {
+            live.prepare_cache()?;
+        }
+        if self.paused {
+            player.command(b'p');
+        }
+        self.player = Some(player);
+        self.toast("原视频直放不可用，已切换到兼容播放", false);
+        Ok(())
+    }
+
+    fn render(&mut self) -> Result<()> {
+        self.collect();
+        if let Err(e) = self.refresh_icon_drag() {
+            self.cancel_icon();
+            self.toast(&e.to_string(), true);
+        }
+        if self.visible && self.panel.animating() {
+            self.dirty = true;
+            if self.panel.advance(Instant::now()) {
+                if let Err(e) = self.sync_preview() {
+                    self.toast(&e.to_string(), true);
+                }
+            }
+        }
+        if let Some(p) = &mut self.player {
+            if let Err(e) = p.check() {
+                self.player_failed(e);
+            }
+        }
+        let preparing = self.player.as_ref().is_some_and(player::Player::preparing);
+        let mut changed = false;
+        if let Some(bg) = &mut self.live {
+            let idle = !preparing && (!self.visible || self.preview.is_some());
+            bg.pause(self.paused || idle);
+            if idle {
+                bg.release_decoder();
+            }
+            let result = bg.update(&self.gpu).and_then(|updated| {
+                changed = updated;
+                if updated || (preparing && bg.ended) {
+                    if let Some(player) = &mut self.player {
+                        player.frame(&self.gpu, bg)?;
+                    }
+                }
+                Ok(())
+            });
+            if let Err(e) = result {
+                self.player_failed(e);
+            }
+        }
+        if let Some(preview) = &mut self.preview {
+            preview.pause(
+                !self.visible
+                    || if self.panel.selection.is_some() {
+                        self.panel.manual_pause
+                    } else {
+                        self.paused
+                    },
+            );
+            if !self.visible {
+                preview.release_decoder();
+            }
+            match preview.update(&self.gpu) {
+                Ok(true) => self.dirty = true,
+                Ok(false) => {}
+                Err(e) => {
+                    self.preview = None;
+                    self.widget_dirty = true;
+                    self.toast(&e.to_string(), true);
+                }
+            }
+        } else if changed {
+            self.dirty = true;
+        }
+        // No wallpaper (or an unavailable preview) must never suppress the UI.
+        let bg = self
+            .preview
+            .as_ref()
+            .or(self.live.as_ref())
+            .unwrap_or(&self.fallback);
+        let current = self.current();
+        if self.cfg.system_accent {
+            // An uncommitted preview never becomes the system theme source.
+            let active = self.live.as_ref().unwrap_or(bg);
+            if let Err(e) = self.accent.sync(current.as_deref(), active, &self.gpu) {
+                self.cfg.system_accent = false;
+                let rollback = self.accent.restore().and_then(|_| self.save());
+                let msg = if rollback.is_err() {
+                    "配色恢复失败，请检查 Windows 个性化设置".to_string()
+                } else {
+                    format!("系统主题色同步已关闭 · {e}")
+                };
+                self.panel.toast = Some((msg, Instant::now()));
+                self.dirty = true;
+            }
+        }
+        let preview_status = self.visible && (self.panel.page == 1 || self.panel.target() == 1);
+        let system = self
+            .widgets
+            .get("system")
+            .filter(|_| !self.hidden && !self.cfg.collapsed.contains("system"));
+        let custom = self
+            .widgets
+            .get("custom")
+            .filter(|_| !self.hidden && !self.cfg.collapsed.contains("custom"));
+        let sensors = custom.filter(|_| {
+            self.cfg.custom_layout.iter().any(|t| {
+                matches!(t.key.as_str(), "cpu" | "ram" | "up" | "down")
+                    || t.key.starts_with("disk:")
+            })
+        });
+        if self
+            .sensor
+            .poll(preview_status || system.is_some() || sensors.is_some())
+        {
+            self.dirty |= preview_status;
+            for screen in system.into_iter().chain(sensors) {
+                self.pointer_dirty.insert(screen.hwnd.0 as usize);
+            }
+        }
+        let model = view::Model {
+            accent: self.accent.color,
+            autostart: &self.autostart,
+            updates: &self.updates,
+            scene_preview: bg.scene_preview,
+            cfg: &self.cfg,
+            walls: &self.walls,
+            entries: &self.entries,
+            active: current.as_deref(),
+            paused: self.paused,
+            local: self.live.is_some(),
+            hidden: self.hidden,
+            engine: self.engine.running.is_some(),
+            acrylic: self.acrylic,
+            stats: &self.sensor.stats,
+        };
+        if self.last_clock.elapsed() >= Duration::from_secs(1) {
+            self.last_clock = Instant::now();
+            self.widget_dirty |= self.widgets.contains_key("clock");
+            if let Some(card) =
+                custom.filter(|_| self.cfg.custom_layout.iter().any(|t| t.key == "clock"))
+            {
+                self.pointer_dirty.insert(card.hwnd.0 as usize);
+            }
+            self.dirty |= self.panel.page == 1;
+        }
+        let wallpaper = self.live.as_ref().unwrap_or(bg);
+        if let Some(editor) = &mut self.group_editor {
+            if let Err(e) = editor.render(&mut self.gpu, &self.cfg, wallpaper) {
+                self.group_editor = None;
+                self.panel.toast = Some((format!("无法绘制分组编辑窗口 · {e}"), Instant::now()));
+                self.dirty = true;
+            }
+        }
+        if self.cfg.glass
+            && wallpaper.animated()
+            && self.last_widget_frame.elapsed() >= Duration::from_millis(42)
+        {
+            self.widget_dirty = true;
+        }
+        let mut presented = false;
+        if self.visible && self.dirty {
+            presented = self
+                .main
+                .frame(&mut self.gpu, self.panel.animating(), |g, s| {
+                    view::draw(g, s, &mut self.panel, &model, bg)
+                })?;
+            if presented {
+                if let Some(drops) = &self.main.drops {
+                    drops.present(&self.panel.hits[&(self.main.hwnd.0 as usize)]);
+                }
+            }
+            self.dirty = !presented || self.panel.animating();
+        }
+        if !self.hidden {
+            let all = std::mem::take(&mut self.widget_dirty);
+            if all {
+                self.last_widget_frame = Instant::now();
+            }
+            // Explorer may destroy an individual child between two events.
+            // Reattach missing children now. The periodic sync also retries
+            // if the desktop host itself is still being recreated.
+            let mut detached = false;
+            self.widgets.retain(|key, s| {
+                if !self.pointer_dirty.remove(&(s.hwnd.0 as usize))
+                    && !all
+                    && s.retry_delay() != Some(0)
+                {
+                    return true;
+                }
+                let attached = unsafe { IsWindow(Some(s.hwnd)).as_bool() };
+                detached |= !attached;
+                let valid = attached
+                    && s.frame(&mut self.gpu, false, |g, s| {
+                        view::widget(g, s, key, &mut self.panel, &model, wallpaper)
+                    })
+                    .inspect(|presented| {
+                        if *presented {
+                            if let Some(drops) = &s.drops {
+                                drops.present(&self.panel.hits[&(s.hwnd.0 as usize)]);
+                            }
+                        }
+                    })
+                    .is_ok();
+                if !valid {
+                    self.panel.hits.remove(&(s.hwnd.0 as usize));
+                }
+                valid
+            });
+            if detached {
+                if let Err(e) = self.widget_sync() {
+                    self.toast(&e.to_string(), true);
+                }
+            }
+        }
+        self.pointer_dirty.clear();
+        if presented {
+            self.request_thumbs();
+        }
+        Ok(())
+    }
+    fn key(&mut self, msg: &MSG) -> Result<bool> {
+        if msg.message != WM_KEYDOWN {
+            return Ok(false);
+        }
+        let key = msg.wParam.0 as u16;
+        if let Some(editor) = &self.group_editor {
+            if msg.hwnd == editor.input.hwnd || msg.hwnd == editor.screen.hwnd {
+                if key == VK_ESCAPE.0 || key == VK_RETURN.0 {
+                    self.group_editor_event(
+                        if key == VK_RETURN.0 {
+                            "saveEditor"
+                        } else {
+                            "dismissEditor"
+                        },
+                        [0.; 2],
+                    )?;
+                    return Ok(true);
+                }
+                return Ok(false);
+            }
+        }
+        if self.panel.modal.as_ref().is_some_and(|m| m.0 == "editCard")
+            && msg.hwnd == self.main.hwnd
+        {
+            if key == VK_ESCAPE.0 {
+                if self.panel.board.finish(true) {
+                    unsafe {
+                        let _ = ReleaseCapture();
+                    }
+                } else {
+                    self.panel.modal = None;
+                    self.panel.board = dashboard::Editor::default();
+                }
+                self.dirty = true;
+                return Ok(true);
+            }
+            if key == VK_DELETE.0 && !self.panel.board.dragging() {
+                if let Some(i) = self.panel.board.selected {
+                    let id = self.panel.board.tiles[i].key.clone();
+                    self.panel.board.toggle(&id);
+                    self.dirty = true;
+                }
+                return Ok(true);
+            }
+        }
+        if key == VK_ESCAPE.0 {
+            if self.panel.icon_press.is_some() || self.panel.drag.is_some() || self.cursor.is_some()
+            {
+                self.cancel_icon();
+                self.panel.drag = None;
+                self.set_file_hover(None);
+                self.pressed = None;
+                if let Some(d) = self.cursor.take() {
+                    if let Some((key, _)) = self.widgets.iter().find(|(_, s)| s.hwnd == d.hwnd) {
+                        native::resize_widget(d.hwnd, d.bounds)?;
+                        self.cfg
+                            .positions
+                            .insert(key.clone(), (d.bounds.left, d.bounds.top));
+                        if let Some(sz) = d.old_size {
+                            self.cfg.sizes.insert(key.clone(), sz);
+                        } else {
+                            self.cfg.sizes.remove(key);
+                        }
+                        if let (Some(name), Some(page)) = (group_name(key), d.old_page) {
+                            self.panel.group_pages.insert(name.to_owned(), page);
+                        }
+                    }
+                    self.widget_dirty = true;
+                }
+                unsafe {
+                    let _ = ReleaseCapture();
+                }
+                self.dirty = true;
+                return Ok(true);
+            }
+            if self.editor.is_some() {
+                self.edited()?;
+                self.editor = None;
+            } else if self.panel.modal.is_some() {
+                self.panel.modal = None;
+            } else if self.panel.full {
+                self.panel.full = false;
+            } else if self.panel.selection.is_some() {
+                self.panel.selection = None;
+                self.sync_preview()?;
+            } else {
+                self.panel.query.clear();
+                self.panel.reset_scroll();
+            }
+            self.dirty = true;
+            return Ok(true);
+        }
+        if key == VK_RETURN.0 && self.editor.as_ref().is_some_and(|e| e.kind != "note") {
+            let group = self.editor.as_ref().is_some_and(|e| e.kind == "group");
+            self.edited()?;
+            self.editor = None;
+            if group {
+                self.action(
+                    self.main.hwnd,
+                    Hit {
+                        name: "create",
+                        ..Default::default()
+                    },
+                )?;
+            }
+            return Ok(true);
+        }
+        if key == 0x4b && unsafe { GetKeyState(VK_CONTROL.0 as i32) } < 0 {
+            let h = self.main.hwnd;
+            if let Some(hit) = self
+                .panel
+                .hits
+                .get(&(h.0 as usize))
+                .and_then(|v| v.iter().find(|x| x.name == "search"))
+                .cloned()
+            {
+                self.action(h, hit)?;
+            }
+            return Ok(true);
+        }
+        Ok(false)
+    }
+    fn pump(&mut self) -> Result<bool> {
+        let mut msg = MSG::default();
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                if msg.message == WM_QUIT {
+                    return Ok(false);
+                }
+                if self.key(&msg)? {
+                    continue;
+                }
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+        }
+        while let Some((h, v)) = native::next() {
+            match self.handle(h, v) {
+                Ok(false) => return Ok(false),
+                Ok(true) => {}
+                Err(err) => self.toast(&format!("{err:#}"), true),
+            }
+        }
+        self.render()?;
+        Ok(true)
+    }
+    fn present_startup(&mut self, logon: bool) -> Result<()> {
+        // Never flash the management window over the desktop on sign-in.
+        // If Explorer could not add the tray icon, keep the UI reachable.
+        self.visible = !logon || !self.in_tray;
+        // Prime the swap chain before revealing the Acrylic window. Request
+        // a visible paint as well, since DWM can skip a hidden presentation.
+        self.render()?;
+        if self.visible {
+            native::show(self.main.hwnd);
+        }
+        Ok(())
+    }
+    fn run(&mut self, logon: bool) -> Result<()> {
+        self.present_startup(logon)?;
+        while self.pump()? {
+            let mut delay = if self.live.as_ref().is_some_and(Background::animated)
+                || self.preview.as_ref().is_some_and(Background::animated)
+            {
+                2
+            } else {
+                500
+            };
+            if self.visible && self.dirty {
+                delay = delay.min(self.main.retry_delay().unwrap_or(0));
+            }
+            if let Some(press) = &self.panel.icon_press {
+                delay = delay.min(press.delay());
+            }
+            if let Some(ms) = self
+                .group_editor
+                .as_ref()
+                .and_then(|e| e.screen.retry_delay())
+            {
+                delay = delay.min(ms);
+            }
+            if !self.hidden {
+                if let Some(retry) = self.widgets.values().filter_map(Screen::retry_delay).min() {
+                    delay = delay.min(retry);
+                }
+            }
+            unsafe {
+                let _ = MsgWaitForMultipleObjectsEx(None, delay, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
+            }
+        }
+        Ok(())
+    }
+}
+struct Runtime;
+impl Runtime {
+    fn new() -> Result<Self> {
+        memory::limit(278_000_000).context("无法设置主程序工作集上限")?;
+        unsafe {
+            let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+            RoInitialize(RO_INIT_SINGLETHREADED)?;
+            OleInitialize(None)?;
+            MFStartup(MF_VERSION, MFSTARTUP_FULL)?;
+        }
+        Ok(Self)
+    }
+}
+impl Drop for Runtime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = MFShutdown();
+            OleUninitialize();
+            RoUninitialize();
+        }
+    }
+}
+fn start(logon: bool) -> Result<()> {
+    if native::existing(!logon) {
+        return Ok(());
+    }
+    let _runtime = Runtime::new()?;
+    if logon {
+        native::wait_for_shell();
+    }
+    if !native::existing(!logon) {
+        Desk::new()?.run(logon)?;
+    }
+    Ok(())
+}
+fn main() {
+    let mut args = std::env::args_os().skip(1);
+    let first = args.next();
+    if first.as_deref() == Some(std::ffi::OsStr::new(autostart::CONFIGURE)) {
+        let params: Vec<_> = args.map(|a| a.to_string_lossy().into_owned()).collect();
+        std::process::exit(autostart::configure(&params));
+    }
+    let logon = first.as_deref() == Some(std::ffi::OsStr::new(autostart::LOGON));
+    if let Err(e) = start(logon) {
+        eprintln!("{e:#}");
+        unsafe {
+            MessageBoxW(
+                None,
+                &HSTRING::from(format!("StarDesk 启动失败\n{e:#}")),
+                w!("StarDesk"),
+                MB_OK | MB_ICONERROR,
+            );
+        }
+    }
+}

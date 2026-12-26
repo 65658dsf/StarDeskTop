@@ -1,0 +1,29 @@
+1 24 "app.manifest"
+1 ICON "ui/app.ico"
+1 VERSIONINFO
+ FILEVERSION @VERSION_WORDS@,0
+ PRODUCTVERSION @VERSION_WORDS@,0
+ FILETYPE 1
+BEGIN
+ BLOCK "StringFileInfo"
+ BEGIN
+  BLOCK "040904B0"
+  BEGIN
+   VALUE "CompanyName", "NingMeng123\0"
+#ifdef STARDESK_ENGINE
+   VALUE "FileDescription", "StarDesk Wallpaper Engine\0"
+   VALUE "OriginalFilename", "StarDeskEngine.exe\0"
+#else
+   VALUE "FileDescription", "StarDesk\0"
+   VALUE "OriginalFilename", "StarDesk.exe\0"
+#endif
+   VALUE "ProductName", "StarDesk\0"
+   VALUE "FileVersion", "@VERSION@\0"
+   VALUE "ProductVersion", "@VERSION@\0"
+  END
+ END
+ BLOCK "VarFileInfo"
+ BEGIN
+  VALUE "Translation", 0x409, 1200
+ END
+END
