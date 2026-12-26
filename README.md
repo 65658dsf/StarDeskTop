@@ -9,7 +9,7 @@
 用 StarDesk 在 Windows 桌面上循环播放本地视频，随手查看便签、日历和分好类的应用。无需安装 Wallpaper Engine。
 
 [![最新正式版](https://img.shields.io/github/v/release/65658dsf/StarDeskTop?style=flat-square&color=7974dc&label=Release)](https://github.com/65658dsf/StarDeskTop/releases/latest)
-[![下载量](https://img.shields.io/github/downloads/65658dsf/StarDeskTop/total?style=flat-square&color=508bcc&label=Downloads)](https://github.com/65658dsf/StarDeskTop/releases)
+[![下载量](https://img.shields.io/github/downloads/65658dsf/StarDeskTop/total?style=flat-square&color=508bcc&label=Downloads&cacheSeconds=1800)](https://github.com/65658dsf/StarDeskTop/releases)
 [![发布构建](https://img.shields.io/github/actions/workflow/status/65658dsf/StarDeskTop/release.yml?style=flat-square&color=3f9984&label=Build)](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)
 [![Stars](https://img.shields.io/github/stars/65658dsf/StarDeskTop?style=flat-square&color=d09845&label=Stars)](https://github.com/65658dsf/StarDeskTop/stargazers)
 
@@ -45,6 +45,8 @@
 3. **布置桌面**。在「桌面组件」中点「添加分组」，可以同时打开办公学习、开发工具和游戏等分组。拖动标题栏移动卡片，拖动边缘或角落调整大小。
 
 > 开启图标分组后，Windows 桌面图标默认隐藏。在「设置 → 隐藏桌面图标」中选「显示」即可同时保留两者。
+
+> 已经在使用 StarDesk 1.0.0 或更新版本？打开「设置 → [软件更新](docs/updates.png)」就能检查和下载新版本。更换程序前请先从托盘退出，并保留原来的 `Wallpapers` 文件夹。
 
 > 当前版本面向主显示器。建议从 H.264 编码的 MP4 开始。网页和场景包需要运行中的 Wallpaper Engine，可在「设置」中关闭扩展。
 
