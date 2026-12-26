@@ -1,0 +1,144 @@
+import AppKit
+import AVFoundation
+import UniformTypeIdentifiers
+
+func owned(_ value: UnsafeMutablePointer<CChar>?) -> String? {
+    guard let value else { return nil }
+    defer { sd_release(value) }
+    return String(cString: value)
+}
+
+struct Wall: Codable, Identifiable {
+    let id, title, path: String
+    let preview: String?
+    var url: URL { URL(fileURLWithPath: path) }
+    var video: Bool { Library.videos.contains(url.pathExtension.lowercased()) }
+    var imported: Bool { id.hasPrefix("import-") }
+    var dynamic: Bool { video || url.pathExtension.lowercased() == "gif" }
+}
+
+enum Library {
+    static let fm = FileManager.default
+    static let videos = ["mp4","mov","m4v"]
+    static let formats = videos + ["png","jpeg","jpg","gif","heic","webp","tif","tiff","bmp"]
+    static let types = (formats + ["mpkg","json"]).compactMap { UTType(filenameExtension: $0) }
+    static let adjacent = Bundle.main.bundleURL.deletingLastPathComponent().appendingPathComponent("Wallpapers")
+    static let local = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("StarDesk/Wallpapers")
+    static var root: URL { UserDefaults.standard.url(forKey: "wallpaperFolder") ?? adjacent }
+    static var writable: URL {
+        let check = fm.fileExists(atPath: root.path) ? root : root.deletingLastPathComponent()
+        return fm.isWritableFile(atPath: check.path) && !check.path.contains("/AppTranslocation/") ? root : local
+    }
+    static func defaults(_ folder: URL) -> [Wall] {
+        guard let json = owned(sd_defaults(folder.appendingPathComponent("Default").path)) else { return [] }
+        return (try? JSONDecoder().decode([Wall].self, from: Data(json.utf8))) ?? []
+    }
+    static func read() -> [Wall] {
+        var items: [Wall] = []
+        var seen = Set<String>()
+        for folder in [root, local] {
+            let imports = folder.appendingPathComponent("Imports")
+            let dirs = (try? fm.contentsOfDirectory(at: imports, includingPropertiesForKeys: nil, options: .skipsHiddenFiles)) ?? []
+            for dir in dirs where UUID(uuidString: dir.lastPathComponent) != nil {
+                guard let data = try? Data(contentsOf: dir.appendingPathComponent("media.json")),
+                      let info = try? JSONDecoder().decode(Record.self, from: data),
+                      formats.contains(info.ext) else { continue }
+                let path = dir.appendingPathComponent("video." + info.ext).path
+                let id = "import-" + dir.lastPathComponent
+                if fm.fileExists(atPath: path), seen.insert(id).inserted {
+                    items.append(Wall(id: id, title: info.title, path: path, preview: nil))
+                }
+            }
+        }
+        items.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
+        return items + defaults(root)
+    }
+
+    struct Record: Codable { let title, ext: String }
+    enum Problem: Error { case unsupported }
+    static func copyMedia(_ input: URL, to folder: URL) throws -> String {
+        var source = input
+        var title = input.deletingPathExtension().lastPathComponent
+        if input.lastPathComponent.lowercased() == "project.json" {
+            let base = input.deletingLastPathComponent().resolvingSymlinksInPath()
+            guard let info = try JSONSerialization.jsonObject(with: Data(contentsOf: input)) as? [String:Any],
+                  let relative = info["file"] as? String else { throw Problem.unsupported }
+            source = base.appendingPathComponent(relative).standardizedFileURL.resolvingSymlinksInPath()
+            guard source.path.hasPrefix(base.path + "/") else { throw Problem.unsupported }
+            title = info["title"] as? String ?? source.deletingPathExtension().lastPathComponent
+        }
+        let dir = folder.appendingPathComponent("Imports").appendingPathComponent(UUID().uuidString)
+        try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+        do {
+            var ext = source.pathExtension.lowercased()
+            if ext == "mpkg" {
+                guard let name = owned(sd_extract(source.path, dir.path)) else { throw Problem.unsupported }
+                ext = (name as NSString).pathExtension
+            } else {
+                guard formats.contains(ext), (try source.resourceValues(forKeys: [.isRegularFileKey])).isRegularFile == true else {
+                    throw Problem.unsupported
+                }
+                try fm.copyItem(at: source.resolvingSymlinksInPath(), to: dir.appendingPathComponent("video." + ext))
+            }
+            let url = dir.appendingPathComponent("video." + ext)
+            if videos.contains(ext) {
+                guard AVURLAsset(url: url).isPlayable else { throw Problem.unsupported }
+            } else if CGImageSourceCreateWithURL(url as CFURL, nil) == nil { throw Problem.unsupported }
+            try JSONEncoder().encode(Record(title: title, ext: ext)).write(to: dir.appendingPathComponent("media.json"), options: .atomic)
+            return "import-" + dir.lastPathComponent
+        } catch {
+            // This UUID directory was just created for this import.
+            try? fm.removeItem(at: dir)
+            throw error
+        }
+    }
+
+    static let cache: NSCache<NSString, NSImage> = {
+        let cache = NSCache<NSString, NSImage>()
+        cache.totalCostLimit = 32 * 1024 * 1024
+        return cache
+    }()
+    static func image(_ item: Wall, maxPixels: Int) -> NSImage? {
+        let key = "\(item.path)-\(maxPixels)" as NSString
+        if let hit = cache.object(forKey: key) { return hit }
+        let cg: CGImage?
+        if item.video && item.preview == nil {
+            let generator = AVAssetImageGenerator(asset: AVURLAsset(url: item.url))
+            generator.appliesPreferredTrackTransform = true
+            generator.maximumSize = CGSize(width: maxPixels, height: maxPixels)
+            cg = try? generator.copyCGImage(at: .zero, actualTime: nil)
+        } else {
+            let path = item.preview ?? item.path
+            guard let data = CGImageSourceCreateWithURL(URL(fileURLWithPath: path) as CFURL, nil) else { return nil }
+            let options: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceThumbnailMaxPixelSize: maxPixels,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            cg = CGImageSourceCreateThumbnailAtIndex(data, 0, options as CFDictionary)
+        }
+        guard let cg else { return nil }
+        let result = NSImage(cgImage: cg, size: .zero)
+        cache.setObject(result, forKey: key, cost: cg.bytesPerRow * cg.height)
+        return result
+    }
+
+    static func selfTest() throws {
+        let walls = defaults(adjacent)
+        precondition(walls.count == 6 && walls.filter(\.video).count == 1)
+        for wall in walls {
+            precondition(image(wall, maxPixels: 320) != nil)
+            if wall.video { precondition(AVURLAsset(url: wall.url).isPlayable) }
+        }
+        precondition(owned(sd_category("/Applications/Xcode.app")) == "开发工具")
+        precondition(owned(sd_category("report.xlsx")) == "办公学习")
+        let folder = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: folder) }
+        let still = walls.first { !$0.video }!
+        let id = try copyMedia(still.url, to: folder)
+        precondition(id.hasPrefix("import-") && defaults(folder).isEmpty)
+        precondition(!fm.fileExists(atPath: folder.appendingPathComponent("Default").path))
+        print("StarDesk \(Bundle.main.infoDictionary?["CFBundleShortVersionString"] ?? "") – checked Rust bridge, video, images, import and groups")
+    }
+}

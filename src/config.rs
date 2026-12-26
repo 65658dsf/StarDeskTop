@@ -3,12 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     env, fs,
-    io::Read,
     path::{Path, PathBuf},
 };
 use windows::{core::HSTRING, Win32::Storage::FileSystem::*};
 
-const ASSETS: &[(&str, &[u8])] = include!(concat!(env!("OUT_DIR"), "/assets.rs"));
 pub const CARD_TITLE: &str = "自定义卡片";
 pub const WIDGETS: [(&str, i32, i32, i32, i32); 5] = [
     ("clock", 296, 150, 0, 0),
@@ -182,28 +180,8 @@ pub fn data_dir() -> Result<PathBuf> {
     } else {
         p
     };
+    fs::create_dir_all(&p).context("无法创建用户数据目录")?;
     Ok(p)
-}
-
-pub fn install_ui(data: &Path) -> Result<PathBuf> {
-    let ui = data.join("ui");
-    // Compare the installed assets in chunks, without allocating a second 4K video.
-    let mut buffer = vec![0; 64 * 1024];
-    for &(name, bytes) in ASSETS {
-        let p = ui.join(name);
-        let installed = fs::File::open(&p).is_ok_and(|mut file| {
-            file.metadata().is_ok_and(|m| m.len() == bytes.len() as u64)
-                && bytes.chunks(buffer.len()).all(|chunk| {
-                    let part = &mut buffer[..chunk.len()];
-                    file.read_exact(part).is_ok() && part == chunk
-                })
-        });
-        if !installed {
-            fs::create_dir_all(p.parent().context("内置资源目录无效")?)?;
-            fs::write(p, bytes)?;
-        }
-    }
-    Ok(ui)
 }
 
 impl Config {

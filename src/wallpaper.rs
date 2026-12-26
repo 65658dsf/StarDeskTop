@@ -358,7 +358,7 @@ impl Engine {
             .context("无法连接 Wallpaper Engine，请手动打开后重试")?;
         Ok(())
     }
-    pub fn catalogue(&self, ui: &Path, imports: &[PathBuf]) -> Vec<Wall> {
+    pub fn catalogue(&self, defaults: &Path, imports: &[PathBuf]) -> Vec<Wall> {
         let mut walls: Vec<Wall> = Vec::new();
         let mut seen = HashMap::<String, usize>::new();
         let mut add = |w: Wall| {
@@ -377,22 +377,11 @@ impl Engine {
                 add(w)
             }
         }
-        if let Ok(mut w) = load(&ui.join("videos/ningning-bridal.mp4"), "builtin") {
-            w.id = "ningning-bridal".into();
-            w.title = "柠柠 · 星光花嫁 4K".into();
-            w.preview = Some(w.file.with_extension("jpg"));
-            add(w);
-        }
-        for (name, title) in [
-            ("moon", "星月之境"),
-            ("wind", "风起青丘"),
-            ("city", "霓虹夜雨"),
-            ("sand", "暮色流沙"),
-            ("aurora", "极光之夜"),
-        ] {
-            if let Ok(mut w) = load(&ui.join(format!("images/{name}.png")), "builtin") {
-                w.title = title.into();
-                w.id = name.into();
+        for asset in stardesk_core::defaults(defaults) {
+            if let Ok(mut w) = load(&asset.path, "builtin") {
+                w.id = asset.id.into();
+                w.title = asset.title.into();
+                w.preview = asset.preview;
                 add(w);
             }
         }

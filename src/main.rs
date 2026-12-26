@@ -96,7 +96,7 @@ struct WidgetDrag {
 
 struct Desk {
     data: PathBuf,
-    ui: PathBuf,
+    defaults: PathBuf,
     cfg: Config,
     autostart: autostart::Controller,
     updates: update::Controller,
@@ -154,7 +154,11 @@ fn wake(main: usize) {
 impl Desk {
     fn new() -> Result<Self> {
         let data = config::data_dir()?;
-        let ui = config::install_ui(&data)?;
+        let defaults = if cfg!(any(test, debug_assertions)) {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui")
+        } else {
+            imports::folder(&data)?.join("Default")
+        };
         let mut cfg = Config::read(&data)?;
         if !dashboard::valid(&cfg.custom_layout) {
             cfg.custom_layout.clear();
@@ -165,7 +169,7 @@ impl Desk {
         } else {
             Engine::find()
         };
-        let walls = engine.catalogue(&ui, &cfg.imports);
+        let walls = engine.catalogue(&defaults, &cfg.imports);
         let hwnd = native::main_window()?;
         let acrylic = native::acrylic(hwnd, cfg.glass);
         let gpu = Gpu::new()?;
@@ -176,7 +180,7 @@ impl Desk {
             accent: accent::Accent::new(&data),
             desktop_icons: (!cfg!(test)).then(|| desktop_icons::DesktopIcons::new(&data)),
             data,
-            ui,
+            defaults,
             cfg,
             autostart: autostart::Controller::default(),
             updates: update::Controller::default(),
@@ -713,7 +717,7 @@ impl Desk {
         } else {
             Engine::default()
         };
-        self.walls = self.engine.catalogue(&self.ui, &self.cfg.imports);
+        self.walls = self.engine.catalogue(&self.defaults, &self.cfg.imports);
         self.panel.selection = None;
         self.thumbs.requested.clear();
         self.sync_preview()
@@ -1599,7 +1603,7 @@ impl Desk {
                         if now.current != self.engine.current || now.running != self.engine.running
                         {
                             self.engine = now;
-                            self.walls = self.engine.catalogue(&self.ui, &self.cfg.imports);
+                            self.walls = self.engine.catalogue(&self.defaults, &self.cfg.imports);
                             if self.live.is_none() {
                                 self.paused = false;
                             }

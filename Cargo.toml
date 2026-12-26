@@ -1,11 +1,15 @@
 [package]
 name = "stardesk"
-version = "1.0.0"
+version = "1.0.1"
 edition = "2021"
 authors = ["NingMeng123"]
-description = "Windows 动态壁纸、桌面组件与图标分组"
+description = "Windows 与 macOS 动态壁纸、桌面组件与图标分组"
 publish = false
 default-run = "stardesk"
+
+[lib]
+name = "stardesk_core"
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "StarDeskEngine"
@@ -15,10 +19,12 @@ bench = false
 
 [dependencies]
 anyhow = "1"
-base64 = "0.22"
-png = "0.18"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22"
+png = "0.18"
 windows-numerics = "0.3"
 windows-core = "0.62"
 windows = { version = "0.62", features = [

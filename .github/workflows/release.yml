@@ -4,6 +4,11 @@ on:
   push:
     tags: ['v*.*.*']
   workflow_dispatch:
+    inputs:
+      check_only:
+        description: 'Build and verify all packages without publishing'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -13,13 +18,11 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  release:
-    name: Build and publish Windows x64
-    if: github.event_name == 'push'
+  windows:
+    name: Windows x64 · portable and installer
+    if: github.event_name == 'push' || inputs.check_only
     runs-on: windows-latest
     timeout-minutes: 35
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,6 +34,7 @@ jobs:
           if ($LASTEXITCODE) { throw 'Rust installation failed' }
           rustup default stable
       - name: Check release version
+        if: github.event_name == 'push'
         shell: pwsh
         run: |
           $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
@@ -41,29 +45,88 @@ jobs:
       - run: cargo fmt --all --check
       - run: cargo clippy --locked --all-targets -- -D warnings
       - run: cargo test --locked
-      - name: Build portable package and update manifest
-        shell: pwsh
-        run: ./scripts/package.ps1
-      - name: Publish stable release
-        env:
-          GH_TOKEN: ${{ github.token }}
+      - name: Build and test ZIP and installer
         shell: pwsh
         run: |
-          $manifest = Get-Content dist/latest.json -Raw | ConvertFrom-Json
-          $zip = Join-Path dist $manifest.filename
-          $notes = "docs/releases/$($manifest.version).md"
-          $options = if (Test-Path -LiteralPath $notes) { @('--notes-file', $notes) } else { @('--generate-notes') }
-          gh release create $env:GITHUB_REF_NAME $zip dist/latest.json dist/SHA256SUMS.txt --verify-tag --latest --title "StarDesk $($manifest.version) 正式版" @options
+          if (!(Get-Command ISCC.exe -ErrorAction SilentlyContinue) -and
+              !(Test-Path "$([Environment]::GetFolderPath('ProgramFilesX86'))\Inno Setup *\ISCC.exe") -and
+              !(Test-Path "$env:ProgramFiles\Inno Setup *\ISCC.exe")) {
+            choco install innosetup -y --no-progress
+            if ($LASTEXITCODE) { throw "Inno Setup installation failed." }
+          }
+          ./scripts/package.ps1
+          ./scripts/test-installer.ps1
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stardesk-windows
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dist/StarDesk-*-windows-x64.zip
+            dist/StarDesk-*-windows-x64-setup.exe
+
+  macos:
+    name: macOS · Apple silicon, Intel and universal
+    if: github.event_name == 'push' || inputs.check_only
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Set up both Rust targets and test shared core
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+          rustup target add aarch64-apple-darwin x86_64-apple-darwin
+          cargo test --lib --locked
+      - name: Build, inspect and test Mac packages
+        run: bash scripts/package-macos.sh
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: stardesk-macos
+          compression-level: 0
+          if-no-files-found: error
+          path: |
+            dist/StarDesk-*-macos-universal.zip
+            dist/StarDesk-*-macos-*.pkg
+
+  publish:
+    name: Verify all packages and prepare release
+    needs: [windows, macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: stardesk-*
+          merge-multiple: true
+          path: dist
+      - run: python3 scripts/release.py
+      - name: Publish stable release
+        if: github.event_name == 'push'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          version=$(jq -r '.version' dist/latest.json)
+          test "v$version" = "$GITHUB_REF_NAME"
+          options=(--generate-notes)
+          if [[ -f "docs/releases/$version.md" ]]; then options=(--notes-file "docs/releases/$version.md"); fi
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest --title "StarDesk $version 正式版" "${options[@]}"
 
   mirror:
     name: Sync latest stable release to OpenList
-    needs: release
+    needs: publish
     if: >-
       !cancelled() && github.repository == '65658dsf/StarDeskTop' &&
-      (needs.release.result == 'success' ||
-      (github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'))
+      ((github.event_name == 'push' && needs.publish.result == 'success') ||
+      (github.event_name == 'workflow_dispatch' && !inputs.check_only && github.ref == 'refs/heads/main'))
     runs-on: windows-latest
-    timeout-minutes: 15
+    timeout-minutes: 55
     steps:
       - name: Check mirror configuration
         id: config
@@ -88,7 +151,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release download -D dist -p latest.json -p SHA256SUMS.txt -p 'StarDesk-*-windows-x64.zip'
+          gh release download -D dist -p latest.json -p SHA256SUMS.txt -p 'StarDesk-*-windows-x64.zip' -p 'StarDesk-*-windows-x64-setup.exe' -p 'StarDesk-*-macos-universal.zip' -p 'StarDesk-*-macos-*.pkg'
       - name: Upload and verify OpenList files
         if: steps.config.outputs.enabled == 'true'
         env:

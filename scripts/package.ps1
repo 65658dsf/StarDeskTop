@@ -1,3 +1,4 @@
+param([switch]$PortableOnly, [string]$OutputDir = 'dist')
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')
 try {
@@ -6,41 +7,52 @@ try {
     $version = $metadata.packages[0].version
     if ($version -cnotmatch '^\d+\.\d+\.\d+$') { throw 'Only stable releases can be packaged.' }
     if ((rustc -vV) -notcontains 'host: x86_64-pc-windows-msvc') {
-        throw 'Use the x86_64-pc-windows-msvc toolchain to package the portable application.'
+        throw 'Use the x86_64-pc-windows-msvc toolchain.'
     }
     cargo build --release --locked --bins
-    if ($LASTEXITCODE -ne 0) { throw 'Build failed.' }
-    $binary = Join-Path $metadata.target_directory 'release\stardesk.exe'
-    $out = New-Item -ItemType Directory -Path 'dist' -Force
-    $exe = Join-Path $out.FullName 'StarDesk.exe'
-    $zip = Join-Path $out.FullName "StarDesk-$version-windows-x64.zip"
-    Copy-Item -LiteralPath $binary -Destination $exe -Force
-    $engine = Join-Path $out.FullName 'StarDeskEngine.exe'
-    Copy-Item -LiteralPath (Join-Path $metadata.target_directory 'release\StarDeskEngine.exe') -Destination $engine -Force
-    $files = @($exe, $engine)
-    foreach ($file in $files) {
-        if ((Get-Item -LiteralPath $file).VersionInfo.ProductVersion -cne $version) {
-            throw "Unexpected product version in $file"
+    if ($LASTEXITCODE) { throw 'Build failed.' }
+    $out = (New-Item -ItemType Directory -Path $OutputDir -Force).FullName
+    # Never include user imports, previously built packages or settings in a release.
+    $stage = Join-Path $metadata.target_directory ("package-" + [guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Path $stage | Out-Null
+    foreach ($name in 'StarDesk.exe','StarDeskEngine.exe') {
+        $exe = Join-Path $stage $name
+        Copy-Item -LiteralPath (Join-Path $metadata.target_directory "release\$name") -Destination $exe
+        $bin = Get-Item -LiteralPath $exe
+        if ($bin.VersionInfo.ProductVersion -cne $version -or $bin.Length -gt 20MB) {
+            throw "Unexpected product version or embedded media in $name"
         }
     }
-    foreach ($document in 'usage.md', 'Lucide-LICENSE.txt', 'ThirdPartyNotices.txt') {
-        $path = Join-Path $out.FullName $document
-        Copy-Item -LiteralPath (Join-Path 'docs' $document) -Destination $path -Force
-        $files += $path
+    foreach ($name in 'usage.md','Lucide-LICENSE.txt','ThirdPartyNotices.txt') {
+        Copy-Item -LiteralPath "docs\$name" -Destination $stage
     }
-    Compress-Archive -LiteralPath $files -DestinationPath $zip -CompressionLevel Optimal -Force
-    $hashes = Get-FileHash -LiteralPath $exe,$engine,$zip -Algorithm SHA256
-    $hashes | ForEach-Object {
-        '{0}  {1}' -f $_.Hash.ToLowerInvariant(), (Split-Path -Leaf $_.Path)
-    } | Set-Content -LiteralPath (Join-Path $out.FullName 'SHA256SUMS.txt') -Encoding ascii
-    $archive = Get-Item -LiteralPath $zip
-    [ordered]@{
-        version = $version
-        filename = $archive.Name
-        size = $archive.Length
-        sha256 = $hashes[-1].Hash.ToLowerInvariant()
-    } | ConvertTo-Json | Set-Content -LiteralPath (Join-Path $out.FullName 'latest.json') -Encoding ascii
-    Get-Item -LiteralPath $exe,$engine,$zip | Select-Object FullName,Length
+    foreach ($name in Get-Content -LiteralPath 'scripts\media.txt') {
+        $dest = Join-Path $stage "Wallpapers\Default\$name"
+        New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
+        Copy-Item -LiteralPath "ui\$name" -Destination $dest
+    }
+    $prefix = "StarDesk-$version-windows-x64"
+    $zip = Join-Path $out "$prefix.zip"
+    Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal -Force
+    Get-Item -LiteralPath $zip | Select-Object FullName,Length
+    if (!$PortableOnly) {
+        $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
+        if (!$compiler) {
+            $compiler = Get-ChildItem -Path (([Environment]::GetFolderPath('ProgramFilesX86')) + '\Inno Setup *\ISCC.exe'),"$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
+                Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
+        }
+        if (!$compiler) { throw 'Install Inno Setup 6.3 or later, or specify -PortableOnly.' }
+        & $compiler /Qp "/DStage=$stage" "/DVersion=$version" "/O$out" "/F$prefix-setup" "$PSScriptRoot\StarDesk.iss"
+        if ($LASTEXITCODE) { throw 'Installer build failed.' }
+        Get-Item -LiteralPath (Join-Path $out "$prefix-setup.exe") | Select-Object FullName,Length
+    }
 } finally {
+    if ($stage -and (Test-Path -LiteralPath $stage)) {
+        $root = (Resolve-Path -LiteralPath $metadata.target_directory).Path
+        $full = (Resolve-Path -LiteralPath $stage).Path
+        if ((Split-Path $full) -eq $root -and (Split-Path $full -Leaf) -cmatch '^package-[0-9a-f]{32}$') {
+            Remove-Item -LiteralPath $full -Recurse -Force
+        }
+    }
     Pop-Location
 }

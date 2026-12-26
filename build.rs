@@ -16,7 +16,11 @@ fn resource_compiler() -> PathBuf {
 }
 
 fn main() {
-    println!("cargo:rerun-if-changed=ui");
+    println!("cargo:rerun-if-changed=build.rs");
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
+        return;
+    }
+    println!("cargo:rerun-if-changed=ui/app.ico");
     println!("cargo:rerun-if-changed=app.rc");
     println!("cargo:rerun-if-changed=app.manifest");
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
@@ -54,25 +58,6 @@ fn main() {
             .expect("Install the Windows SDK shader compiler fxc.exe");
         assert!(status.success(), "shader compilation failed");
     }
-    let mut files = vec![];
-    for root in ["ui/images", "ui/videos"] {
-        for e in fs::read_dir(root)
-            .unwrap()
-            .flatten()
-            .filter(|e| e.path().is_file())
-        {
-            let path = e.path();
-            let name = path
-                .strip_prefix("ui")
-                .unwrap()
-                .to_string_lossy()
-                .replace('\\', "/");
-            let full = path.canonicalize().unwrap();
-            files.push(format!("({name:?}, include_bytes!({full:?}) as &[u8]),"));
-        }
-    }
-    files.sort();
-    fs::write(out.join("assets.rs"), format!("&[{}]", files.join("\n"))).unwrap();
     let gnu = env::var("CARGO_CFG_TARGET_ENV").unwrap() == "gnu";
     for bin in ["stardesk", "StarDeskEngine"] {
         let res = out.join(bin).with_extension(if gnu { "o" } else { "res" });

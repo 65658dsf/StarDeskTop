@@ -9,6 +9,7 @@ use std::{
     io::{BufReader, Read, Seek, SeekFrom},
     path::Path,
 };
+#[cfg(windows)]
 use windows::{
     core::{Interface, HSTRING},
     Win32::{
@@ -193,6 +194,7 @@ fn parse(reader: &mut (impl Read + Seek), size: u64) -> Result<Package> {
     })
 }
 
+#[cfg(windows)]
 impl Member {
     pub fn stream(self, wic: &IWICImagingFactory, path: &Path) -> Result<IWICStream> {
         unsafe {
@@ -207,6 +209,7 @@ impl Member {
 
 // Shared by the manager video decoder and optional audio in StarDeskEngine.
 // The MP4 sample offsets and seeks are relative to the video, not the archive.
+#[cfg(windows)]
 pub fn source_reader(path: &Path, attributes: Option<&IMFAttributes>) -> Result<IMFSourceReader> {
     unsafe {
         if !is_package(path) {
@@ -220,6 +223,7 @@ pub fn source_reader(path: &Path, attributes: Option<&IMFAttributes>) -> Result<
             .context("Windows 无法解码 MPKG 包内视频")
     }
 }
+#[cfg(windows)]
 pub(crate) fn video_reader(
     path: &Path,
     entry: Member,

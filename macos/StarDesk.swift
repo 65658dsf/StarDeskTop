@@ -1,0 +1,78 @@
+import SwiftUI
+import AppKit
+
+@MainActor
+final class Manager: NSObject, NSApplicationDelegate {
+    let desk = Desk()
+    private var main: NSWindow!
+    private var tray: NSStatusItem!
+    @objc func show() {
+        main.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+    @objc func restore() { desk.restore() }
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let bar = NSMenu()
+        let appMenu = NSMenu()
+        appMenu.addItem(withTitle: "关于 StarDesk", action: #selector(NSApplication.orderFrontStandardAboutPanel(_:)), keyEquivalent: "")
+        appMenu.addItem(.separator())
+        appMenu.addItem(withTitle: "隐藏 StarDesk", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        appMenu.addItem(withTitle: "退出 StarDesk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        bar.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = appMenu
+        let edit = NSMenu(title: "编辑")
+        for (title, selector, key) in [("撤销","undo:","z"), ("剪切","cut:","x"), ("拷贝","copy:","c"), ("粘贴","paste:","v"), ("全选","selectAll:","a")] {
+            edit.addItem(withTitle: title, action: NSSelectorFromString(selector), keyEquivalent: key)
+        }
+        bar.addItem(withTitle: "", action: nil, keyEquivalent: "").submenu = edit
+        NSApp.mainMenu = bar
+        tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        tray.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "StarDesk")
+        let menu = NSMenu()
+        menu.addItem(withTitle: "打开 StarDesk", action: #selector(show), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "恢复原桌面", action: #selector(restore), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "退出 StarDesk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        tray.menu = menu
+        main = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
+                        styleMask: [.titled,.resizable,.closable,.miniaturizable,.fullSizeContentView],
+                        backing: .buffered, defer: false)
+        main.isReleasedWhenClosed = false
+        main.title = "StarDesk"
+        main.titlebarAppearsTransparent = true
+        main.titleVisibility = .hidden
+        main.isMovableByWindowBackground = true
+        main.contentView = NSHostingView(rootView: MainView(desk: desk))
+        main.minSize = NSSize(width: 920, height: 625)
+        main.center()
+        main.setFrameAutosaveName("StarDesk-Window")
+        show()
+        desk.start()
+    }
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        show()
+        return true
+    }
+    func applicationWillTerminate(_ notification: Notification) { desk.engine.stop() }
+}
+
+@main
+enum StarDesk {
+    @MainActor static func main() throws {
+        let args = CommandLine.arguments
+        if args.contains("--self-test") {
+            try Library.selfTest()
+            return
+        }
+        let app = NSApplication.shared
+        let delegate: NSApplicationDelegate
+        if args.count == 4 && args[1] == "--desktop" {
+            app.setActivationPolicy(.accessory)
+            delegate = Desktop(URL(fileURLWithPath: args[2]), muted: args[3] == "mute")
+        } else {
+            app.setActivationPolicy(.regular)
+            delegate = Manager()
+        }
+        app.delegate = delegate
+        withExtendedLifetime(delegate) { app.run() }
+    }
+}
