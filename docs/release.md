@@ -11,7 +11,7 @@ git tag -a "v$version" -m "StarDesk $version"
 git push origin "v$version"
 ```
 
-[Release 工作流](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)在推送正式版标签时并行构建 Windows x64 和 macOS。要先试跑，选择 **Run workflow** 并勾选 **Build and verify all packages without publishing**。试跑会生成 Actions 构件，不会写入 Release 或 OpenList。
+[Release 工作流](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)在推送正式版标签时并行构建 Windows x64 和 macOS。要先试跑，选择 **Run workflow** 并勾选 **Build and verify all packages without publishing**。试跑会生成 Actions 构件，不会写入 Release 或 OpenList。勾选 **Only test macOS on an Intel host** 可以单独验证 Intel 环境，也不会发布。
 
 - **Windows** 运行 Rust 检查和测试，生成便携 ZIP 与安装 EXE。在隔离的构建机上静默安装、比对文件、模拟用户删除默认素材后升级，最后检查卸载会保留个人文件。
 - **macOS** 分别编译 arm64 和 x86_64，合并通用程序。构建三个 PKG 和一个通用 ZIP，检查架构、应用本地签名和安装内容，运行程序自检。发布包未使用 Developer ID 签名或公证。
@@ -28,6 +28,6 @@ git push origin "v$version"
 
 ## 补传或手动维护
 
-没有配置密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**，保留试跑选项未勾选。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。
+没有配置密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**，保持两项测试选项均未勾选。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。
 
 手动维护时，将发布页的两份 ZIP、一个安装 EXE 和三份 PKG 原样上传到上述目录，再上传 `SHA256SUMS.txt`，最后覆盖 `latest.json`。请保留所有包的原始文件名和内容。使用 StarDesk 的「设置 → 软件更新 → 中国大陆 → 检查更新」验证镜像。

@@ -10,17 +10,22 @@ on:
         type: boolean
         default: false
 
+      test_intel:
+        description: 'Only test macOS on an Intel host (no publishing)'
+        type: boolean
+        default: false
+
 permissions:
   contents: read
 
 concurrency:
-  group: ${{ inputs.check_only && format('stardesk-check-{0}', github.run_id) || 'stardesk-stable' }}
+  group: ${{ (inputs.check_only || inputs.test_intel) && format('stardesk-check-{0}', github.run_id) || 'stardesk-stable' }}
   cancel-in-progress: false
 
 jobs:
   windows:
     name: Windows x64 · portable and installer
-    if: github.event_name == 'push' || inputs.check_only
+    if: github.event_name == 'push' || (inputs.check_only && !inputs.test_intel)
     runs-on: windows-latest
     timeout-minutes: 35
     steps:
@@ -67,8 +72,8 @@ jobs:
 
   macos:
     name: macOS · Apple silicon, Intel and universal
-    if: github.event_name == 'push' || inputs.check_only
-    runs-on: macos-latest
+    if: github.event_name == 'push' || inputs.check_only || inputs.test_intel
+    runs-on: ${{ inputs.test_intel && 'macos-15-intel' || 'macos-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -126,7 +131,7 @@ jobs:
     if: >-
       !cancelled() && github.repository == '65658dsf/StarDeskTop' &&
       ((github.event_name == 'push' && needs.publish.result == 'success') ||
-      (github.event_name == 'workflow_dispatch' && !inputs.check_only && github.ref == 'refs/heads/main'))
+      (github.event_name == 'workflow_dispatch' && !inputs.check_only && !inputs.test_intel && github.ref == 'refs/heads/main'))
     runs-on: windows-latest
     timeout-minutes: 55
     steps:
