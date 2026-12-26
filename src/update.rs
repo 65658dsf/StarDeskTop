@@ -1,4 +1,4 @@
-//! Portable stable releases. Only the two configured origins can supply
+//! Stable releases. Only the two configured origins can supply
 //! updates. A manifest never chooses a URL, local path or executable.
 mod net;
 use crate::config::UpdateSource;
@@ -44,12 +44,46 @@ pub struct Release {
 
 impl Release {
     fn parse(body: &str) -> Result<Self> {
-        let release: Self = serde_json::from_str(body.trim_start_matches('\u{feff}'))?;
+        let installed = std::env::current_exe().is_ok_and(|path| {
+            path.with_file_name("unins000.dat").is_file()
+                && path.with_file_name("unins000.exe").is_file()
+        });
+        Self::parse_for(body, installed)
+    }
+    pub fn installer(&self) -> bool {
+        self.filename.ends_with("-setup.exe")
+    }
+    fn parse_for(body: &str, installed: bool) -> Result<Self> {
+        let manifest: serde_json::Value =
+            serde_json::from_str(body.trim_start_matches('\u{feff}'))?;
+        let mut release: Self = serde_json::from_value(manifest.clone())?;
         version(&release.version)?;
         ensure!(
             release.filename == format!("StarDesk-{}-windows-x64.zip", release.version),
             "更新包名称不正确"
         );
+        if installed {
+            if let Some(package) = manifest
+                .get("packages")
+                .and_then(|p| p.get("windows_installer"))
+            {
+                #[derive(Deserialize)]
+                struct InstallPackage {
+                    filename: String,
+                    size: u64,
+                    sha256: String,
+                }
+                let installer: InstallPackage = serde_json::from_value(package.clone())?;
+                ensure!(
+                    installer.filename
+                        == format!("StarDesk-{}-windows-x64-setup.exe", release.version),
+                    "安装包名称不正确"
+                );
+                release.filename = installer.filename;
+                release.size = installer.size;
+                release.sha256 = installer.sha256;
+            }
+        }
         ensure!(
             (1..=512 * 1024 * 1024).contains(&release.size)
                 && release.sha256.len() == 64
@@ -184,7 +218,7 @@ fn save_package(
     })();
     drop(out);
     result?;
-    fs::rename(&partial.0, &path).context("无法保存更新包，请关闭正在使用的压缩包")?;
+    fs::rename(&partial.0, &path).context("无法保存更新包，请关闭正在使用的更新包")?;
     Ok(path)
 }
 
@@ -419,6 +453,23 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn installed_and_portable_updates_are_distinct() -> Result<()> {
+        let mut data = manifest();
+        assert!(!Release::parse_for(&data.to_string(), true)?.installer());
+        data["packages"] = serde_json::json!({"windows_installer": {
+            "filename": "StarDesk-1.10.0-windows-x64-setup.exe",
+            "size": 999,
+            "sha256": "a".repeat(64)
+        }});
+        assert!(!Release::parse_for(&data.to_string(), false)?.installer());
+        let setup = Release::parse_for(&data.to_string(), true)?;
+        assert!(setup.installer());
+        assert_eq!(setup.size, 999);
+        data["packages"]["windows_installer"]["filename"] = "../other.exe".into();
+        assert!(Release::parse_for(&data.to_string(), true).is_err());
+        Ok(())
+    }
     #[test]
     fn explicit_sources_skip_region_detection() {
         use Route::*;

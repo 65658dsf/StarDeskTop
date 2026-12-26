@@ -62,7 +62,11 @@ impl Painter<'_, '_> {
                 "badge-check",
                 0x8bf2cc,
                 format!("已下载并校验 {latest}"),
-                "从托盘退出 StarDesk，再解压覆盖原程序".into(),
+                if release.is_some_and(|r| r.installer()) {
+                    "从托盘退出 StarDesk，再运行安装包".into()
+                } else {
+                    "从托盘退出，替换两个程序并保留 Wallpapers".into()
+                },
             ),
             State::Error(e) => (
                 "circle-alert",

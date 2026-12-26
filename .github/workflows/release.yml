@@ -14,7 +14,7 @@ permissions:
   contents: read
 
 concurrency:
-  group: stardesk-stable
+  group: ${{ inputs.check_only && format('stardesk-check-{0}', github.run_id) || 'stardesk-stable' }}
   cancel-in-progress: false
 
 jobs:
@@ -68,7 +68,7 @@ jobs:
   macos:
     name: macOS · Apple silicon, Intel and universal
     if: github.event_name == 'push' || inputs.check_only
-    runs-on: macos-15
+    runs-on: macos-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
