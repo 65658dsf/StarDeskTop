@@ -15,8 +15,8 @@ git push origin "v$version"
 
 ## 配置 OpenList 镜像
 
-1. **准备目录**。在 OpenList 后台的「存储」确认挂载路径。可将独立存储挂载到 `/stardesktop`。已有 `/xzn` 挂载时，也可以从文件首页进入 `xzn`，新建 `stardesktop` 文件夹。二选一即可。允许访客读取和下载，关闭访客写入。
-2. **创建发布账号**。从后台左侧「用户 → 添加」建立专用账号，把基本路径设成上一步的完整目录，只授予读写该目录所需的权限。后续同步需要允许覆盖同名的版本清单。
+1. **确认目录**。大陆镜像使用 [`/xzn/StarDesktop`](https://oss.xzncraft.cn/xzn/StarDesktop)。对象存储区分大小写。访客可以读取和下载，不能上传。
+2. **创建发布账号**。从后台左侧「用户 → 添加」建立专用账号，把基本路径设成 `/xzn/StarDesktop`，只授予读写该目录所需的权限。后续同步需要允许覆盖同名的版本清单。
 3. **添加密钥**。在[仓库 Actions 密钥](https://github.com/65658dsf/StarDeskTop/settings/secrets/actions)点击 **New repository secret**，分别创建 `OPENLIST_USERNAME` 和 `OPENLIST_PASSWORD`。以后的正式版会自动同步。工作流也兼容 `OPENLIST_TOKEN`，优先使用专用账号。
 
 > OpenList「设置 → 其他」中的管理令牌可访问全站。优先使用目录受限的发布账号。请勿把任何密钥写进代码、客户端或发布包。

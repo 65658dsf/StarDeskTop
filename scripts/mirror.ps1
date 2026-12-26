@@ -2,7 +2,7 @@
 # the upload step. A failed transfer must not advertise a new version.
 $ErrorActionPreference = 'Stop'
 $origin = 'https://oss.xzncraft.cn'
-$folders = @('/stardesktop', '/xzn/stardesktop')
+$folders = @('/xzn/StarDesktop', '/stardesktop', '/xzn/stardesktop')
 $dist = Join-Path $PSScriptRoot '..\dist'
 $manifest = Get-Content -LiteralPath (Join-Path $dist 'latest.json') -Raw | ConvertFrom-Json
 if ($manifest.version -cnotmatch '^\d+\.\d+\.\d+$' -or
@@ -58,17 +58,25 @@ if ($account.code -ne 200 -or !$account.data.base_path -or $account.data.role -e
     throw 'Check the OpenList publishing account.'
 }
 $base = $account.data.base_path.TrimEnd('/')
+$guest = Invoke-RestMethod -Uri "$origin/api/me" -MaximumRedirection 0 -TimeoutSec 30
+if ($guest.code -ne 200 -or $guest.data.role -ne 1 -or $null -eq $guest.data.permission) {
+    throw 'Cannot verify guest permissions.'
+}
 $folder = $null
 foreach ($path in $folders) {
     if ($base -and $base -cne $path) { continue }
     $listing = Invoke-OpenListPost 'fs/list' @{path = $path; page = 1; per_page = 1}
     if ($listing.code -eq 200) {
-        if ($listing.data.write) { throw 'Disable guest writes on the public release folder.' }
+        # OpenList v4.2.10 fsread.go checks CanWrite AND (CanWriteContent OR
+        # write_content_bypass). CanWriteContent is permission bit 3.
+        if ($listing.data.write -and (($guest.data.permission -band 8) -or $listing.data.write_content_bypass)) {
+            throw 'Disable guest uploads on the public release folder.'
+        }
         $folder = $path
         break
     }
 }
-if (!$folder) { throw 'Create a publicly readable /stardesktop or /xzn/stardesktop folder matching the account base path.' }
+if (!$folder) { throw 'Check the publishing account base path and public access to /xzn/StarDesktop.' }
 
 foreach ($name in $manifest.filename, 'SHA256SUMS.txt', 'latest.json') {
     $file = Get-Item -LiteralPath (Join-Path $dist $name)

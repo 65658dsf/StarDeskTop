@@ -17,7 +17,8 @@ use std::{
 
 const REPO: &str = "65658dsf/StarDeskTop";
 const MIRROR: &str = "oss.xzncraft.cn";
-const FOLDERS: [&str; 2] = ["/stardesktop", "/xzn/stardesktop"];
+// The object storage backend treats path components as case-sensitive.
+const FOLDERS: [&str; 3] = ["/xzn/StarDesktop", "/stardesktop", "/xzn/stardesktop"];
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 

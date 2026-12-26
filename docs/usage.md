@@ -9,7 +9,7 @@
 | 下载线路 | 何时使用 |
 | --- | --- |
 | 自动 | 中国大陆优先访问 OpenList，镜像暂不可用时尝试 GitHub。其他地区直接使用 GitHub。 |
-| 中国大陆 | 只使用 `oss.xzncraft.cn` 上的 OpenList 镜像。镜像尚未同步时可手动切换到 GitHub。 |
+| 中国大陆 | 只使用 [OpenList 大陆镜像](https://oss.xzncraft.cn/xzn/StarDesktop)。镜像尚未同步时可手动切换到 GitHub。 |
 | GitHub | 只使用 [StarDeskTop 的正式发布页](https://github.com/65658dsf/StarDeskTop/releases/latest)。 |
 
 自动选线会通过 HTTPS 请求 Cloudflare 的 `/cdn-cgi/trace`，读取出口网络的地区码。读取失败时参考 Windows 地区设置。手动选择线路会跳过这一步。网络服务可见连接所用的 IP 地址。检查更新不会发送壁纸、桌面文件、便签或账号信息。
