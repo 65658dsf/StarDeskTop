@@ -1,5 +1,6 @@
 //! Stable releases. Only the two configured origins can supply
 //! updates. A manifest never chooses a URL, local path or executable.
+pub mod cache;
 pub mod install;
 pub mod media;
 mod net;

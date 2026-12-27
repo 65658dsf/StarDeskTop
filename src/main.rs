@@ -2597,8 +2597,7 @@ impl Desk {
         }
         Ok(())
     }
-    fn run(&mut self, logon: bool) -> Result<()> {
-        self.present_startup(logon)?;
+    fn run(&mut self) -> Result<()> {
         while self.pump()? {
             let mut delay = if self.live.as_ref().is_some_and(Background::animated)
                 || self.preview.as_ref().is_some_and(Background::animated)
@@ -2691,7 +2690,12 @@ fn start(logon: bool, after_update: bool, update_failed: bool) -> Result<()> {
             desk.updates.state =
                 update::State::Error("安装未完成，已关闭自动安装。请检查文件夹权限后重试。".into());
         }
-        desk.run(logon)?;
+        desk.present_startup(logon)?;
+        // Covers both installer and portable upgrades, including older updaters.
+        if !update_failed && !cfg!(any(test, debug_assertions)) {
+            let _ = std::thread::Builder::new().spawn(update::cache::cleanup);
+        }
+        desk.run()?;
     }
     Ok(())
 }
@@ -2703,6 +2707,10 @@ fn main() {
         std::process::exit(autostart::configure(&params));
     }
     let mode = first.as_ref().and_then(|s| s.to_str());
+    if mode == Some("--cleanup-updates") {
+        update::cache::cleanup();
+        return;
+    }
     if mode == Some("--install-wallpapers") {
         if update::media::installer().is_err() {
             std::process::exit(1);

@@ -28,8 +28,21 @@ function Invoke-Setup([switch]$Remember, [switch]$Updating, [string]$Language) {
         throw "Expected installer language $expected."
     }
 }
+# Even when launch is unchecked, a completed manual install clears its download
+# and older packages, leaving pending upgrades and unrelated files alone.
+$cache = (New-Item -Path "$env:LOCALAPPDATA\StarDesk\Updates" -ItemType Directory -Force).FullName
+$current = Join-Path $cache (Split-Path -Leaf $setup)
+$old = Join-Path $cache "StarDesk-1.0.0-windows-$Architecture.zip"
+$pending = Join-Path $cache "StarDesk-99.0.0-windows-$Architecture-setup.exe"
+$partial = "$old.123.part"
+$other = Join-Path $cache 'personal.zip'
+foreach ($file in $current,$old,$pending,$partial,$other) { Set-Content -LiteralPath $file 'test' }
 # The next install must re-detect the display language and still remember the path.
 Invoke-Setup -Language zh_CN
+if ((Test-Path -LiteralPath $old) -or (Test-Path -LiteralPath $current)) { throw 'Obsolete downloads were retained.' }
+foreach ($file in $pending,$partial,$other) {
+    if ((Get-Content -LiteralPath $file) -ne 'test') { throw "Unexpected cleanup of $file" }
+}
 foreach ($file in Get-ChildItem -LiteralPath $reference -File -Recurse) {
     $copy = Join-Path $destination ([IO.Path]::GetRelativePath($reference, $file.FullName))
     if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
@@ -47,9 +60,11 @@ $stage = Join-Path $testRoot ('.StarDesk-update-' + [guid]::NewGuid().ToString('
 New-Item -Path $stage -ItemType Directory | Out-Null
 $stagedSetup = Join-Path $stage 'setup.exe'
 Copy-Item -LiteralPath $setup -Destination $stagedSetup
+Set-Content -LiteralPath $current 'keep until restart'
 $flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS','/STARDESKPORTABLE=1','/NOICONS',('/DIR="' + $stage + '"'))
 $p = Start-Process -FilePath $stagedSetup -WorkingDirectory $stage -ArgumentList $flags -WindowStyle Hidden -Wait -PassThru
 if ($p.ExitCode -or @(Get-ChildItem -LiteralPath $stage -Force).Count -ne 3) { throw 'Unexpected files during portable upgrade.' }
+if (!(Test-Path -LiteralPath $current)) { throw 'Extraction cleared the download before replacement.' }
 foreach ($name in 'StarDesk.exe','StarDeskEngine.exe') {
     if ((Get-FileHash -LiteralPath "$stage\$name").Hash -ne (Get-FileHash -LiteralPath "$reference\$name").Hash) {
         throw "Portable installer extraction mismatch for $name"
@@ -90,7 +105,9 @@ foreach ($case in 'imports', 'external', 'update') {
         New-Item -ItemType Directory -Path $media -Force | Out-Null
         Set-Content -LiteralPath "$media\sample.MP4" 'keep'
     }
+    if ($case -eq 'update') { Set-Content -LiteralPath $current 'keep until restart' }
     Invoke-Setup -Updating:($case -eq 'update')
+    if ($case -eq 'update' -and !(Test-Path -LiteralPath $current)) { throw 'Update cleared the download before restart.' }
     if (!(Test-Path -LiteralPath "$library\.defaults-initialized") -or (Test-Path -LiteralPath "$library\Default")) {
         throw "Unexpected defaults in $case"
     }

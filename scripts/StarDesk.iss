@@ -126,6 +126,7 @@ end;
 procedure CurStepChanged(CurStep: TSetupStep);
 var
   Folder: String;
+  ResultCode: Integer;
 begin
   if (CurStep = ssPostInstall) and (not PortableUpdate) and
      ((not FirstInstall) or (not WizardIsTaskSelected('wallpapers'))) then begin
@@ -133,4 +134,10 @@ begin
     if ForceDirectories(Folder) and not FileExists(Folder + '\.defaults-initialized') then
       SaveStringToFile(Folder + '\.defaults-initialized', '', False);
   end;
+  // Manual setup may finish without launching the app. In-app upgrades
+  // wait for a successful restart, especially when extracting to staging.
+  if (CurStep = ssDone) and (not PortableUpdate) and
+     (ExpandConstant('{param:STARDESKUPDATE|0}') <> '1') then
+    Exec(ExpandConstant('{app}\StarDesk.exe'), '--cleanup-updates',
+      ExpandConstant('{app}'), SW_HIDE, ewNoWait, ResultCode);
 end;
