@@ -93,3 +93,9 @@ unsafe extern "C" fn sd_latest_directory(listing: *const c_char) -> *mut c_char 
         Err(_) => std::ptr::null_mut(),
     }
 }
+
+#[no_mangle]
+unsafe extern "C" fn sd_claim_defaults(folder: *const c_char, updating: i32) -> i32 {
+    let path = CStr::from_ptr(folder).to_string_lossy();
+    crate::default_media::claim(Path::new(path.as_ref()), updating != 0) as i32
+}

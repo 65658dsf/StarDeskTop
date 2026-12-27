@@ -68,7 +68,13 @@ final class Desk: ObservableObject {
         let keys = prefs.stringArray(forKey: "cards") ?? []
         if keys.contains(where: { $0.hasPrefix("group:") }) { scan() }
         for key in keys { toggle(key) }
-        if MediaCatalog.firstUse(Library.writable) { fetchDefaults() }
+        let library = Library.writable
+        if prefs.string(forKey: "initializedDefaults") != library.path {
+            let updating = CommandLine.arguments.dropFirst().first == "--updated"
+            let skip = updating || !walls.isEmpty || prefs.url(forKey: "wallpaperFolder") != nil
+            prefs.set(library.path, forKey: "initializedDefaults")
+            if MediaCatalog.firstUse(library, skip: skip) { fetchDefaults() }
+        }
         updates.canRestart = { [weak self] in self?.busy == false && self?.fetchingDefaults == false && NSApp.modalWindow == nil }
         if (prefs.object(forKey: "automaticUpdates") as? Bool) ?? true { updates.check() }
     }

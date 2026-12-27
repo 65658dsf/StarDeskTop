@@ -267,9 +267,6 @@ impl Desk {
         if let Err(e) = d.widget_sync() {
             d.toast(&e.to_string(), true);
         }
-        if !cfg!(any(test, debug_assertions)) && update::media::first_use(&d.defaults) {
-            d.fetch_defaults();
-        }
         Ok(d)
     }
     fn fetch_defaults(&mut self) {
@@ -2664,7 +2661,7 @@ impl Drop for Runtime {
         }
     }
 }
-fn start(logon: bool, update_failed: bool) -> Result<()> {
+fn start(logon: bool, after_update: bool, update_failed: bool) -> Result<()> {
     if native::existing(!logon) {
         return Ok(());
     }
@@ -2674,6 +2671,19 @@ fn start(logon: bool, update_failed: bool) -> Result<()> {
     }
     if !native::existing(!logon) {
         let mut desk = Desk::new()?;
+        // Installed editions leave the choice to Setup. A portable upgrade
+        // must also skip initialization even if the entire library was deleted.
+        if !cfg!(any(test, debug_assertions))
+            && desk.cfg.initialized_defaults.as_ref() != Some(&desk.defaults)
+        {
+            let download =
+                !desk.updates.location.1 && update::media::first_use(&desk.defaults, after_update);
+            desk.cfg.initialized_defaults = Some(desk.defaults.clone());
+            let _ = desk.save();
+            if download {
+                desk.fetch_defaults();
+            }
+        }
         if update_failed {
             desk.cfg.auto_install_updates = false;
             let _ = desk.save();
@@ -2704,7 +2714,8 @@ fn main() {
         return;
     }
     let failed = mode == Some(update::install::FAILED);
-    let logon = if failed || mode == Some(update::install::UPDATED) {
+    let after_update = failed || mode == Some(update::install::UPDATED);
+    let logon = if after_update {
         if let Some(name) = args.next().and_then(|s| s.into_string().ok()) {
             update::install::cleanup(&name);
         }
@@ -2712,7 +2723,7 @@ fn main() {
     } else {
         mode == Some(autostart::LOGON)
     };
-    if let Err(e) = start(logon, failed) {
+    if let Err(e) = start(logon, after_update, failed) {
         eprintln!("{e:#}");
         unsafe {
             MessageBoxW(

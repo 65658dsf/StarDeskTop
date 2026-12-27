@@ -1,0 +1,11 @@
+#!/bin/sh
+# Detect the previous app before pkgbuild replaces it. Record the choice even
+# for a legacy installation whose entire wallpaper library was deleted.
+base="$HOME/Applications/StarDesk"
+if [ "$(id -u)" != 0 ] && [ -d "$base/StarDesk.app" ]; then
+    folder="$base/Wallpapers"
+    if [ ! -L "$folder" ] && mkdir -p "$folder" && [ ! -e "$folder/.defaults-initialized" ]; then
+        (set -C; : > "$folder/.defaults-initialized") || :
+    fi
+fi
+exit 0

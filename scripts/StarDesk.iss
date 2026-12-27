@@ -52,11 +52,43 @@ begin
   Result := ExpandConstant('{param:STARDESKPORTABLE|0}') = '1';
 end;
 
+function HasWallpaperLibrary: Boolean;
+var
+  Folder, Name, Ext: String;
+  Entry: TFindRec;
+begin
+  Folder := ExpandConstant('{app}\Wallpapers');
+  Result := FileExists(Folder + '\.defaults-initialized');
+  if Result then Exit;
+  if FindFirst(Folder + '\*', Entry) then begin
+    try
+      repeat
+        Name := Lowercase(Entry.Name);
+        Ext := Lowercase(ExtractFileExt(Name));
+        if (Name <> '.') and (Name <> '..') and
+           (((Entry.Attributes and FILE_ATTRIBUTE_DIRECTORY) <> 0) or
+            (Name = 'project.json') or
+            ((Ext <> '') and (Pos('|' + Ext + '|',
+              '|.png|.jpg|.jpeg|.gif|.bmp|.webp|.avif|.heic|.tif|.tiff|' +
+              '.mp4|.webm|.mov|.m4v|.ogv|.mpkg|.mkv|.avi|.pkg|.html|.htm|') > 0))) then begin
+          Result := True;
+          Exit;
+        end;
+      until not FindNext(Entry);
+    finally
+      FindClose(Entry);
+    end;
+  end;
+end;
+
 function OfferWallpapers: Boolean;
 begin
-  Result := not PortableUpdate and not FileExists(ExpandConstant('{app}\StarDesk.exe')) and
-    not DirExists(ExpandConstant('{app}\Wallpapers\Default')) and
-    not FileExists(ExpandConstant('{app}\Wallpapers\.defaults-initialized'));
+  Result := not PortableUpdate and
+    (ExpandConstant('{param:STARDESKUPDATE|0}') <> '1') and
+    not FileExists(ExpandConstant('{app}\StarDesk.exe')) and
+    not FileExists(ExpandConstant('{app}\StarDeskEngine.exe')) and
+    not RegKeyExists(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\cn.xzncraft.StarDesk_is1') and
+    not HasWallpaperLibrary;
 end;
 
 function PrepareToInstall(var NeedsRestart: Boolean): String;
@@ -67,7 +99,7 @@ end;
 
 function FreshInstall: Boolean;
 begin
-  Result := FirstInstall;
+  Result := FirstInstall and not HasWallpaperLibrary;
 end;
 
 procedure CurStepChanged(CurStep: TSetupStep);

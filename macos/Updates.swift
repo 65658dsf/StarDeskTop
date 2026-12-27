@@ -306,6 +306,7 @@ final class Updates: ObservableObject {
             do {
                 let options = NSWorkspace.OpenConfiguration()
                 options.createsNewApplicationInstance = true
+                options.arguments = ["--updated"]
                 _ = try await NSWorkspace.shared.openApplication(at: current, configuration: options)
             } catch {
                 try AppUpgrade.swap(current, next)

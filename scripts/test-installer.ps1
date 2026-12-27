@@ -8,8 +8,9 @@ $testRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
 $destination = Join-Path $testRoot '自定义 StarDesk'
 $reference = Join-Path $testRoot 'portable'
 Expand-Archive -Path 'dist\StarDesk-*-windows-x64.zip' -DestinationPath $reference
-function Invoke-Setup([switch]$Remember) {
+function Invoke-Setup([switch]$Remember, [switch]$Updating) {
     $flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/TASKS=wallpapers','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS')
+    if ($Updating) { $flags += '/STARDESKUPDATE=1' }
     if (!$Remember) { $flags += ('/DIR="' + $destination + '"') }
     $p = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList $flags
     if ($p.ExitCode) { throw "Installer returned $($p.ExitCode)" }
@@ -51,8 +52,38 @@ if (!(Test-Path -LiteralPath $engine)) { throw 'Previous install directory was i
 if ((Test-Path -LiteralPath $example) -or (Get-Content -LiteralPath $personal) -ne 'keep') {
     throw 'Upgrade did not preserve wallpaper changes.'
 }
+# A legacy upgrade may have no media directory OR initialization marker.
+$library = Join-Path $destination 'Wallpapers'
+Rename-Item -LiteralPath $library -NewName 'saved-media'
+$personal = Join-Path $destination 'saved-media\personal.txt'
+Invoke-Setup -Remember
+if ((Test-Path -LiteralPath "$library\Default") -or !(Test-Path -LiteralPath "$library\.defaults-initialized")) {
+    throw 'Reinstall restored a deleted library.'
+}
 $uninstall = Join-Path $destination 'unins000.exe'
 $p = Start-Process -FilePath $uninstall -WindowStyle Hidden -Wait -PassThru -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
 if ($p.ExitCode -or (Get-Content -LiteralPath $personal) -ne 'keep' -or (Test-Path -LiteralPath (Join-Path $destination 'StarDesk.exe'))) {
     throw 'Uninstall check failed.'
+}
+
+# New target with existing imports, and an explicit update into a completely
+# empty target. Even /TASKS=wallpapers must not override either decision.
+foreach ($case in 'imports', 'external', 'update') {
+    $destination = Join-Path $testRoot $case
+    $library = Join-Path $destination 'Wallpapers'
+    if ($case -ne 'update') {
+        $media = if ($case -eq 'imports') { "$library\Imports\personal" } else { $library }
+        New-Item -ItemType Directory -Path $media -Force | Out-Null
+        Set-Content -LiteralPath "$media\sample.MP4" 'keep'
+    }
+    Invoke-Setup -Updating:($case -eq 'update')
+    if (!(Test-Path -LiteralPath "$library\.defaults-initialized") -or (Test-Path -LiteralPath "$library\Default")) {
+        throw "Unexpected defaults in $case"
+    }
+    if ($case -ne 'update' -and (Get-Content -LiteralPath "$media\sample.MP4") -ne 'keep') {
+        throw "User wallpaper changed in $case"
+    }
+    $p = Start-Process -FilePath "$destination\unins000.exe" -WindowStyle Hidden -Wait -PassThru -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART'
+    if ($p.ExitCode) { throw "Uninstall failed in $case" }
+    Write-Output "Skipped default wallpapers for $case"
 }

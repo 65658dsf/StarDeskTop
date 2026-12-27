@@ -3,7 +3,7 @@
 set -euo pipefail
 [[ "$(uname -s)" = Darwin && "$GITHUB_ACTIONS" = true && "$RUNNER_ENVIRONMENT" = github-hosted ]]
 cd "$(dirname "$0")/.."
-pkg=$(echo dist/StarDesk-*-macos-universal.pkg)
+pkg=$(echo "$PWD"/dist/StarDesk-*-macos-universal.pkg)
 installer -dominfo -pkg "$pkg"
 installer -pkg "$pkg" -target CurrentUserHomeDirectory
 cd "$HOME/Applications/StarDesk"
@@ -70,3 +70,24 @@ for asset in ['videos/ningning-bridal.mp4', 'images/moon.png']:
                 player.kill()
     print('Verified desktop process lifecycle for', asset)
 PY
+
+# Simulate deleting the whole library (including the initialization marker)
+# before a manual upgrade. Only this disposable runner's test files are used.
+test "$PWD" = "$HOME/Applications/StarDesk"
+mv Wallpapers saved-wallpapers
+installer -pkg "$pkg" -target CurrentUserHomeDirectory
+test -f Wallpapers/.defaults-initialized
+test ! -e Wallpapers/Default
+"$exe" --install-wallpapers
+test ! -e Wallpapers/Default
+echo "Skipped default wallpapers after full library deletion on upgrade"
+
+# The installer helper also handles user libraries predating the marker.
+mv Wallpapers updated-library
+mkdir -p Wallpapers/Imports/personal
+printf 'keep' > Wallpapers/Imports/personal/video.mp4
+"$exe" --install-wallpapers
+test -f Wallpapers/.defaults-initialized
+test ! -e Wallpapers/Default
+test "$(cat Wallpapers/Imports/personal/video.mp4)" = keep
+echo "Skipped default wallpapers for pre-existing imports"

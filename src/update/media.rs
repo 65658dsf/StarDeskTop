@@ -92,16 +92,9 @@ fn save(input: impl Read, target: &Path, asset: &Asset) -> Result<()> {
     Ok(())
 }
 
-/// The marker lives outside Default so deleting that whole folder is respected.
-pub fn first_use(root: &Path) -> bool {
-    let Some(folder) = root.parent() else {
-        return false;
-    };
-    let marker = folder.join(".defaults-initialized");
-    if marker.exists() || fs::create_dir_all(folder).is_err() {
-        return false;
-    }
-    File::create_new(marker).is_ok() && !root.exists()
+pub fn first_use(root: &Path, updating: bool) -> bool {
+    root.parent()
+        .is_some_and(|folder| stardesk_core::default_media::claim(folder, updating))
 }
 
 // Retry a transient failure once, requesting a fresh link. A slow offline first
@@ -157,7 +150,7 @@ pub fn installer() -> Result<()> {
     let root = std::env::current_exe()?
         .with_file_name("Wallpapers")
         .join("Default");
-    if first_use(&root) {
+    if first_use(&root, false) {
         download(&root, UpdateSource::Auto, || {})?;
     }
     Ok(())
@@ -187,11 +180,11 @@ mod tests {
     fn live_default_media() -> Result<()> {
         let dir = crate::config::data_dir()?.join("live-media");
         let root = dir.join("Default");
-        assert!(first_use(&root));
+        assert!(first_use(&root, false));
         assert_eq!(download(&root, UpdateSource::Mainland, || {})?, 7);
         assert_eq!(stardesk_core::defaults(&root).count(), 6);
         assert_eq!(download(&root, UpdateSource::Mainland, || {})?, 0);
-        assert!(!first_use(&root));
+        assert!(!first_use(&root, false));
         Ok(())
     }
 
@@ -199,7 +192,7 @@ mod tests {
     fn deleted_defaults_stay_deleted_and_user_changes_survive() -> Result<()> {
         let dir = crate::config::data_dir()?.join("media-user");
         let root = dir.join("Default");
-        assert!(first_use(&root));
+        assert!(first_use(&root, false));
         let catalog: Catalog = serde_json::from_str(stardesk_core::MEDIA)?;
         for item in &catalog.files {
             let target = root.join(&item.path);
@@ -226,7 +219,7 @@ mod tests {
         assert!(save(&b"partial"[..], &target, asset).is_err());
         assert!(!target.exists());
         fs::remove_dir_all(&root)?;
-        assert!(!first_use(&root));
+        assert!(!first_use(&root, false));
         fs::remove_dir_all(dir)?;
         Ok(())
     }

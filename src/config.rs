@@ -114,6 +114,9 @@ pub struct Tile {
 #[serde(default)]
 pub struct Config {
     pub imports: Vec<PathBuf>,
+    /// Also remember the last library outside Wallpapers, in case it is deleted.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub initialized_defaults: Option<PathBuf>,
     pub favorites: Vec<String>,
     pub current: Option<String>,
     pub widgets: Vec<String>,
@@ -153,6 +156,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             imports: vec![],
+            initialized_defaults: None,
             favorites: vec![],
             current: None,
             widgets: vec![],

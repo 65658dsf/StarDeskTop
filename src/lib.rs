@@ -2,6 +2,7 @@
 use std::path::{Path, PathBuf};
 
 pub mod classification;
+pub mod default_media;
 
 /// Only the media inventory and hashes ship in the clients.
 pub const MEDIA: &str = include_str!("../scripts/media.json");

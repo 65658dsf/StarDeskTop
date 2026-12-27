@@ -274,6 +274,7 @@ fn run_installer(stage: &Path, destination: &Path, extract_only: bool) -> Result
         .current_dir(stage)
         .args([
             "/SP-",
+            "/STARDESKUPDATE=1",
             "/VERYSILENT",
             "/SUPPRESSMSGBOXES",
             "/NORESTART",

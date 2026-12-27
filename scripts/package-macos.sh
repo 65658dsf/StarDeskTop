@@ -29,8 +29,9 @@ for size in 16 32 128 256 512; do
 done
 iconutil -c icns "$work/StarDesk.iconset" -o "$app/Contents/Resources/StarDesk.icns"
 mkdir -p "$work/hooks"
+cp scripts/macos-preinstall "$work/hooks/preinstall"
 cp scripts/macos-postinstall "$work/hooks/postinstall"
-chmod 755 "$work/hooks/postinstall"
+chmod 755 "$work/hooks/preinstall" "$work/hooks/postinstall"
 cp docs/{usage.md,Lucide-LICENSE.txt,ThirdPartyNotices.txt} "$stage/"
 for cpu in arm64 x86_64; do
     triple=x86_64-apple-darwin

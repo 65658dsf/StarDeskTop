@@ -30,13 +30,8 @@ struct MediaCatalog: Decodable {
         return try JSONDecoder().decode(MediaCatalog.self, from: Data(raw.utf8))
     }
 
-    static func firstUse(_ folder: URL) -> Bool {
-        let marker = folder.appendingPathComponent(".defaults-initialized")
-        do {
-            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-            try Data().write(to: marker, options: .withoutOverwriting)
-            return !FileManager.default.fileExists(atPath: folder.appendingPathComponent("Default").path)
-        } catch { return false }
+    static func firstUse(_ folder: URL, skip: Bool = false) -> Bool {
+        sd_claim_defaults(folder.path, skip ? 1 : 0) == 1
     }
 }
 
