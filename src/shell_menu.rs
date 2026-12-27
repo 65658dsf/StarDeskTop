@@ -5,7 +5,7 @@ mod library;
 use anyhow::{ensure, Context, Result};
 pub(crate) use library::reveal;
 pub use library::wallpaper;
-use std::{path::PathBuf, sync::mpsc};
+use std::{collections::BTreeMap, path::Path, sync::mpsc};
 use windows::{
     core::{w, Interface, HSTRING, PCSTR, PCWSTR},
     Win32::{
@@ -43,8 +43,8 @@ pub fn compact(style: crate::config::MenuStyle) -> bool {
         GetVersionExW(&mut version).map_or(0, |()| version.dwBuildNumber)
     }))
 }
-unsafe fn verbs(menu: HMENU, shell: &IContextMenu) -> std::collections::BTreeMap<String, i32> {
-    let mut commands = std::collections::BTreeMap::new();
+unsafe fn verbs(menu: HMENU, shell: &IContextMenu) -> BTreeMap<String, i32> {
+    let mut commands = BTreeMap::new();
     for i in 0..GetMenuItemCount(Some(menu)) {
         let id = GetMenuItemID(menu, i);
         if !(1..=0x7fff).contains(&id)
@@ -77,22 +77,16 @@ unsafe fn verbs(menu: HMENU, shell: &IContextMenu) -> std::collections::BTreeMap
 pub fn open(
     main: HWND,
     host: HWND,
-    path: PathBuf,
+    entry: &crate::apps::Entry,
     at: POINT,
     extended: bool,
     style: crate::config::MenuStyle,
 ) -> Result<Pending> {
     let host = host.0 as usize;
+    let path = entry.path.clone();
+    let icon = (compact(style) && !extended).then(|| entry.icon.clone());
     on_menu_thread(main, move || {
-        let changed = unsafe {
-            show(
-                HWND(host as _),
-                path,
-                at,
-                extended,
-                compact(style) && !extended,
-            )?
-        };
+        let changed = unsafe { show(HWND(host as _), &path, at, extended, icon.as_deref())? };
         Ok(if changed {
             Outcome::Rescan
         } else {
@@ -210,42 +204,162 @@ unsafe extern "system" fn forward(
     DefSubclassProc(h, msg, w, l)
 }
 
-unsafe fn show(host: HWND, path: PathBuf, at: POINT, extended: bool, simple: bool) -> Result<bool> {
-    ensure!(path.exists(), "目标已移动或删除，请重新扫描");
+// Each menu owns its own verb offsets. Never carry a numeric command from
+// the quick query into a new IContextMenu (including after Shift+right-click).
+struct ExplorerMenu {
+    menu: Menu,
+    shell: IContextMenu,
+    commands: BTreeMap<String, i32>,
+}
+
+impl ExplorerMenu {
+    unsafe fn query(item: &IShellItem, flags: u32) -> Result<Self> {
+        let shell: IContextMenu = item
+            .BindToHandler(None, &BHID_SFUIObject)
+            .context("无法取得资源管理器菜单")?;
+        let menu = Menu(CreatePopupMenu()?);
+        shell
+            .QueryContextMenu(menu.0, 0, 1, 0x7fff, flags | CMF_CANRENAME)
+            .ok()
+            .context("无法读取菜单项")?;
+        ensure!(GetMenuItemCount(Some(menu.0)) > 0, "没有可用操作");
+        let commands = verbs(menu.0, &shell);
+        Ok(Self {
+            menu,
+            shell,
+            commands,
+        })
+    }
+}
+
+// CMF_DEFAULTONLY avoids building the full extension menu. Extra actions use
+// negative IDs outside the Shell range until the user actually selects one.
+const DEFERRED: [(&str, i32); 6] = [
+    ("opencontaining", -3),
+    ("copyaspath", -4),
+    ("windows.modernshare", -5),
+    ("pintohomefile", -6),
+    ("pintohome", -7),
+    ("toggle_start", -8),
+];
+
+fn compact_actions(
+    commands: &BTreeMap<String, i32>,
+    path: &Path,
+    directory: bool,
+    can_rename: bool,
+    modern: bool,
+) -> BTreeMap<String, i32> {
+    let mut actions = commands.clone();
+    if can_rename {
+        actions.insert("rename".into(), flyout::RENAME);
+    }
+    let ext = crate::wallpaper::extension(path);
+    for (verb, id) in DEFERRED {
+        let offer = match verb {
+            "opencontaining" => ext == "lnk",
+            "copyaspath" => true,
+            "windows.modernshare" | "pintohomefile" => modern && !directory,
+            "pintohome" => modern && directory,
+            "toggle_start" => {
+                modern
+                    && (directory || matches!(ext.as_str(), "exe" | "lnk"))
+                    && !commands.contains_key("pintostartscreen")
+                    && !commands.contains_key("unpinfromstart")
+            }
+            _ => false,
+        };
+        if offer {
+            actions.entry(verb.into()).or_insert(id);
+        }
+    }
+    actions
+}
+
+fn resolve_deferred(code: i32, commands: &BTreeMap<String, i32>) -> i32 {
+    let Some(&(verb, _)) = DEFERRED.iter().find(|(_, id)| *id == code) else {
+        return flyout::MORE;
+    };
+    let found = if verb == "toggle_start" {
+        commands
+            .get("pintostartscreen")
+            .or_else(|| commands.get("unpinfromstart"))
+    } else {
+        commands.get(verb)
+    };
+    // Some file types or policies suppress individual commands. Offer the
+    // real Explorer menu in that case, never substitute another action.
+    found.copied().unwrap_or(flyout::MORE)
+}
+
+unsafe fn quick_menu(
+    item: &IShellItem,
+    path: &Path,
+    directory: bool,
+) -> Result<(ExplorerMenu, BTreeMap<String, i32>)> {
+    let short = ExplorerMenu::query(item, CMF_DEFAULTONLY)?;
+    let can_rename = item
+        .GetAttributes(windows::Win32::System::SystemServices::SFGAO_CANRENAME)
+        .is_ok_and(|flags| flags.0 != 0);
+    let actions = compact_actions(
+        &short.commands,
+        path,
+        directory,
+        can_rename,
+        compact(crate::config::MenuStyle::Auto),
+    );
+    Ok((short, actions))
+}
+
+unsafe fn show(
+    host: HWND,
+    path: &Path,
+    at: POINT,
+    extended: bool,
+    icon: Option<&str>,
+) -> Result<bool> {
     // Keep the .lnk itself. Resolving it here would act on the target instead.
     let path = std::path::absolute(path)?;
+    let meta = path.metadata().context("目标已移动或删除，请重新扫描")?;
     let item: IShellItem = SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)
         .context("无法解析文件路径")?;
-    let shell: IContextMenu = item
-        .BindToHandler(None, &BHID_SFUIObject)
-        .context("无法取得资源管理器菜单")?;
-    let menu = Menu(CreatePopupMenu()?);
-    let flags = if extended {
-        CMF_EXTENDEDVERBS
-    } else {
-        CMF_NORMAL
-    };
-    shell
-        .QueryContextMenu(menu.0, 0, 1, 0x7fff, flags | CMF_CANRENAME)
-        .ok()
-        .context("无法读取菜单项")?;
-    ensure!(GetMenuItemCount(Some(menu.0)) > 0, "没有可用操作");
-    let mut commands = verbs(menu.0, &shell);
-    let rename = commands.get("rename").copied();
-    if item
-        .GetAttributes(windows::Win32::System::SystemServices::SFGAO_CANRENAME)
-        .is_ok_and(|flags| flags.0 != 0)
-    {
-        commands.insert("rename".into(), flyout::RENAME);
-    }
     let owner = Owner::at(at)?;
-    let mut selected = if simple {
-        let result = flyout::pick(owner.0, host, at, &commands, &path);
-        #[cfg(test)]
-        ensure!(matches!(result, Ok(0)), "精简菜单未能正确显示或取消");
-        result.unwrap_or(flyout::MORE)
-    } else {
-        flyout::MORE
+    let mut selected = flyout::MORE;
+    let mut quick = None;
+    if let Some(icon) = icon {
+        if let Ok((short, actions)) = quick_menu(&item, &path, meta.is_dir()) {
+            let result = flyout::pick(owner.0, host, at, &actions, icon);
+            #[cfg(test)]
+            ensure!(matches!(result, Ok(0)), "精简菜单未能正确显示或取消");
+            selected = result.unwrap_or(flyout::MORE);
+            if selected == 0 {
+                return Ok(false);
+            }
+            if selected == flyout::RENAME {
+                ensure!(IsWindow(Some(host)).as_bool());
+                return flyout::rename(owner.0, host, &item, &path);
+            }
+            if selected > 0 {
+                quick = Some(short);
+            }
+        }
+    }
+    let ExplorerMenu {
+        shell,
+        menu,
+        commands,
+    } = match quick {
+        Some(short) => short,
+        None => {
+            let flags = if extended {
+                CMF_EXTENDEDVERBS
+            } else {
+                CMF_NORMAL
+            };
+            let full = ExplorerMenu::query(&item, flags)?;
+            selected = resolve_deferred(selected, &full.commands);
+            full
+        }
     };
     if selected == flyout::MORE {
         // Owner and shell live on this thread. Remove the subclass before invoking
@@ -265,7 +379,7 @@ unsafe fn show(host: HWND, path: PathBuf, at: POINT, extended: bool, simple: boo
         return Ok(false);
     }
     ensure!(IsWindow(Some(host)).as_bool());
-    if selected == flyout::RENAME || Some(selected) == rename {
+    if commands.get("rename") == Some(&selected) {
         return flyout::rename(owner.0, host, &item, &path);
     }
     if commands.get("open") == Some(&selected) && IsUserAnAdmin().as_bool() {
@@ -301,4 +415,31 @@ unsafe fn show(host: HWND, path: PathBuf, at: POINT, extended: bool, simple: boo
         return Ok(false);
     }
     Ok(true)
+}
+
+#[test]
+fn compact_selection_never_reuses_an_offset_in_another_menu() {
+    let base = BTreeMap::from([("open".into(), 17), ("copy".into(), 18)]);
+    let link = compact_actions(&base, Path::new("App.LNK"), false, true, true);
+    assert_eq!(link["open"], 17);
+    assert_eq!(link["rename"], flyout::RENAME);
+    let full = BTreeMap::from([
+        ("delete".into(), 17),
+        ("opencontaining".into(), 52),
+        ("unpinfromstart".into(), 18),
+        ("copyaspath".into(), 21),
+    ]);
+    assert_eq!(resolve_deferred(link["opencontaining"], &full), 52);
+    assert_eq!(resolve_deferred(link["copyaspath"], &full), 21);
+    assert_eq!(resolve_deferred(link["toggle_start"], &full), 18);
+    assert_eq!(
+        resolve_deferred(link["windows.modernshare"], &full),
+        flyout::MORE
+    );
+    assert_eq!(resolve_deferred(flyout::MORE, &full), flyout::MORE);
+    let folder = compact_actions(&base, Path::new("Folder"), true, false, true);
+    assert!(!folder.contains_key("opencontaining") && !folder.contains_key("pintohomefile"));
+    assert!(folder.contains_key("pintohome") && !folder.contains_key("rename"));
+    let file = compact_actions(&base, Path::new("test.txt"), false, true, true);
+    assert!(!file.contains_key("toggle_start") && !file.contains_key("runas"));
 }

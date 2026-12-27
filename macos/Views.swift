@@ -237,7 +237,7 @@ struct SettingsView: View {
     @AppStorage("downloadSource") var source = "自动"
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 18) {
+            VStack(alignment: .leading, spacing: 20) {
                 Text("壁纸与桌面").font(.title2.bold())
                 Toggle("登录时打开 StarDesk", isOn: Binding(get: { desk.login }, set: desk.setLogin))
                 Toggle("桌面壁纸静音", isOn: $desk.muted)
@@ -245,7 +245,7 @@ struct SettingsView: View {
                     Button("恢复原桌面", action: desk.restore)
                     Button("隐藏所有组件") { for key in Array(desk.visible) { desk.toggle(key) } }
                 }
-                Divider()
+                Divider().padding(.vertical, 6)
                 Text("壁纸文件").font(.title2.bold())
                 Text("删除 Default 中的文件后，刷新壁纸库即可。导入的副本单独存放在 Imports 中。")
                 HStack {
@@ -258,7 +258,7 @@ struct SettingsView: View {
                     Button("打开导入目录") { NSWorkspace.shared.open(Library.writable) }
                     Button("选择壁纸目录…", action: desk.chooseLibrary)
                 }
-                Divider()
+                Divider().padding(.vertical, 6)
                 Text("软件更新").font(.title2.bold())
                 Toggle("启动时自动检查更新", isOn: $automatic)
                     .onChange(of: automatic) { if !$0 { autoInstall = false } }
@@ -266,7 +266,7 @@ struct SettingsView: View {
                     .onChange(of: autoInstall) { enabled in
                         if enabled {
                             automatic = true
-                            if updates.available { updates.download(installer: false, install: true, automatic: true) }
+                            if updates.available { updates.download(installer: true, install: true, automatic: true) }
                         }
                     }
                 Text("更新位置  " + Bundle.main.bundlePath).textSelection(.enabled).foregroundStyle(.secondary)
@@ -277,14 +277,14 @@ struct SettingsView: View {
                 HStack {
                     Button("检查更新", action: updates.check)
                     if updates.available {
-                        Button("下载并安装") { updates.download(installer: false, install: true) }
+                        Button("下载并安装") { updates.download(installer: true, install: true) }
                         Button("下载安装包") { updates.download(installer: true) }
                         Button("下载通用便携版") { updates.download(installer: false) }
                     }
                     Spacer()
                     Button("退出 StarDesk") { NSApp.terminate(nil) }
                 }.disabled(updates.busy)
-            }.toggleStyle(.switch).padding(22).glass().padding(2)
+            }.toggleStyle(.switch).padding(26).glass().padding(8)
         }
     }
 }

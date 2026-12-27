@@ -44,7 +44,15 @@ impl Painter<'_, '_> {
                 "sparkles",
                 0xbdbaff,
                 format!("发现新版本 {latest}"),
-                format!("当前版本 {version}    ·    更新包 {:.1} MB", mb(size)),
+                format!(
+                    "当前版本 {version}    ·    {} {:.1} MB",
+                    if release.is_some_and(|r| r.installer()) {
+                        "安装包"
+                    } else {
+                        "便携包"
+                    },
+                    mb(size)
+                ),
             ),
             State::Downloading(n) => (
                 "arrow-down",

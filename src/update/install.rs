@@ -91,7 +91,7 @@ impl Pending {
     pub(super) fn prepare(release: &Release) -> Result<Self> {
         let exe = std::env::current_exe()?;
         let root = exe.parent().context("无法定位程序目录")?;
-        release.authorize(installed(root))?;
+        release.authorize()?;
         ensure!(
             exe.file_name()
                 .is_some_and(|s| s.eq_ignore_ascii_case(MAIN)),
@@ -263,10 +263,14 @@ fn replace_portable(root: &Path, stage: &Path, launch: impl FnOnce() -> Result<(
     result
 }
 
-fn run_installer(stage: &Path, root: &Path) -> Result<()> {
+fn run_installer(stage: &Path, destination: &Path, extract_only: bool) -> Result<()> {
     let mut target = OsString::from("/DIR=");
-    target.push(root);
-    let status = Command::new(stage.join(SETUP))
+    target.push(destination);
+    let mut cmd = Command::new(stage.join(SETUP));
+    if extract_only {
+        cmd.args(["/STARDESKPORTABLE=1", "/NOICONS"]);
+    }
+    let status = cmd
         .current_dir(stage)
         .args([
             "/SP-",
@@ -295,10 +299,11 @@ fn apply() -> Result<()> {
     let mut args = std::env::args().skip(2);
     let parent = Parent::open(args.next().context("缺少进程")?.parse()?, root)?;
     let release: Release = serde_json::from_str(&args.next().context("缺少版本")?)?;
-    release.authorize(installed(root))?;
+    release.authorize()?;
     let package = crate::config::data_dir()?
         .join("Updates")
         .join(&release.filename);
+    let install_in_place = release.installer() && installed(root);
     let locks = if release.installer() {
         let target = stage.join(SETUP);
         let mut out = File::create_new(&target)?;
@@ -307,7 +312,23 @@ fn apply() -> Result<()> {
         io::copy(&mut input, &mut out)?;
         out.sync_all()?;
         drop(out);
-        vec![verify(locked(&target)?, &release)?]
+        let mut locks = vec![verify(locked(&target)?, &release)?];
+        if !install_in_place {
+            // Extract the two programs into our private staging folder only.
+            // Never register a portable copy or apply settings from another install.
+            run_installer(stage, stage, true)?;
+            for name in [MAIN, ENGINE] {
+                let file = stage.join(name);
+                ensure!(file.symlink_metadata()?.is_file(), "安装包缺少程序文件");
+                let handle = File::options().read(true).share_mode(1 | 4).open(file)?;
+                ensure!(
+                    (1..=64 * 1024 * 1024).contains(&handle.metadata()?.len()),
+                    "程序大小异常"
+                );
+                locks.push(handle);
+            }
+        }
+        locks
     } else {
         unpack(verify(locked(&package)?, &release)?, stage)?
     };
@@ -327,8 +348,8 @@ fn apply() -> Result<()> {
         cmd.spawn()?;
         Ok(())
     };
-    let result = if release.installer() {
-        run_installer(stage, root).and_then(|_| launch(UPDATED))
+    let result = if install_in_place {
+        run_installer(stage, root, false).and_then(|_| launch(UPDATED))
     } else {
         replace_portable(root, stage, || launch(UPDATED))
     };

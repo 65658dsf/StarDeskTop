@@ -1616,7 +1616,7 @@ impl Desk {
                     self.shell_menu = Some(shell_menu::open(
                         main,
                         h,
-                        entry.path.clone(),
+                        entry,
                         at,
                         extended,
                         self.cfg.menu_style,

@@ -111,7 +111,7 @@ final class Desk: ObservableObject {
     func remove(_ wall: Wall) {
         let confirm = NSAlert()
         confirm.messageText = "将「\(wall.title)」移到废纸篓？"
-        confirm.informativeText = wall.imported ? "只移除 StarDesk 的导入副本，保留原文件。" : "可从废纸篓恢复，或从便携包重新提取。"
+        confirm.informativeText = wall.imported ? "只移除 StarDesk 的导入副本，保留原文件。" : "可从废纸篓恢复，或在设置中补齐默认壁纸。"
         confirm.addButton(withTitle: "移到废纸篓")
         confirm.addButton(withTitle: "取消")
         guard confirm.runModal() == .alertFirstButtonReturn else { return }

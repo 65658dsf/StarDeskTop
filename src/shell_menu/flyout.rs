@@ -73,6 +73,12 @@ fn personalize() -> (bool, [u8; 3]) {
 }
 
 impl Panel {
+    unsafe fn for_icon(actions: &BTreeMap<String, i32>, scale: f32, icon: &str) -> Self {
+        let mut panel = Self::new(actions, scale);
+        panel.file_icon = cached_icon(icon, scale).unwrap_or_default();
+        panel
+    }
+
     fn new(actions: &BTreeMap<String, i32>, scale: f32) -> Self {
         let px = |v: i32| (v as f32 * scale).round() as i32;
         let rect = |x, y, w, h| RECT {
@@ -113,6 +119,7 @@ impl Panel {
             ("opencontaining", "打开文件所在的位置", 0xe8b7),
             ("runas", "以管理员身份运行", 0xea18),
             ("copyaspath", "复制文件地址", 0xe71b),
+            ("toggle_start", "固定到“开始”或取消固定", 0xe718),
             ("pintostartscreen", "固定到“开始”", 0xe718),
             ("unpinfromstart", "从“开始”取消固定", 0xe77a),
             ("pintohomefile", "添加到收藏夹", 0xe734),
@@ -342,28 +349,28 @@ impl Drop for Subclass {
     }
 }
 
+// Reuse the 32px PNG already obtained during the desktop scan. Looking up
+// a shortcut again can block on its target (including network drives).
+unsafe fn cached_icon(data: &str, scale: f32) -> Option<HICON> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let png = STANDARD
+        .decode(data.strip_prefix("data:image/png;base64,")?)
+        .ok()?;
+    let size = (16. * scale).round() as i32;
+    CreateIconFromResourceEx(&png, true, 0x30000, size, size, LR_DEFAULTCOLOR).ok()
+}
+
 pub(super) unsafe fn pick(
     h: HWND,
     host: HWND,
     at: POINT,
     commands: &BTreeMap<String, i32>,
-    path: &Path,
+    icon: &str,
 ) -> Result<i32> {
     let dpi = GetDpiForWindow(h).max(96) as f32 / 96.;
-    let mut panel = Panel::new(commands, dpi);
+    let panel = Panel::for_icon(commands, dpi, icon);
     if panel.buttons.len() <= 1 {
         return Ok(MORE);
-    }
-    let mut file = SHFILEINFOW::default();
-    if SHGetFileInfoW(
-        &HSTRING::from(path.as_os_str()),
-        Default::default(),
-        Some(&mut file),
-        size_of::<SHFILEINFOW>() as u32,
-        SHGFI_ICON | SHGFI_SMALLICON,
-    ) != 0
-    {
-        panel.file_icon = file.hIcon;
     }
     run(h, host, at, panel, "context.png")
 }
@@ -485,6 +492,7 @@ unsafe fn run(h: HWND, host: HWND, at: POINT, panel: Panel, _snapshot: &str) -> 
         SWP_SHOWWINDOW
     };
     SetWindowPos(h, Some(HWND_TOPMOST), x, y, width, height, flags)?;
+    let _ = UpdateWindow(h);
     if !cfg!(test) {
         let _ = SetForegroundWindow(h);
         let _ = SetFocus(Some(h));
@@ -617,4 +625,61 @@ pub(super) unsafe fn rename(h: HWND, host: HWND, item: &IShellItem, path: &Path)
     op.RenameItem(item, &HSTRING::from(value), None)?;
     op.PerformOperations()?;
     Ok(!op.GetAnyOperationsAborted()?.as_bool())
+}
+
+#[test]
+#[ignore = "measures the first compact-menu frame for a temporary shortcut on Windows"]
+fn shortcut_first_frame() -> Result<()> {
+    use std::time::Instant;
+    let _runtime = crate::Runtime::new()?;
+    let path = std::path::absolute(crate::config::data_dir()?.join("StarDesk Menu Test.lnk"))?;
+    unsafe {
+        let link: IShellLinkW = CoCreateInstance(&ShellLink, None, CLSCTX_INPROC_SERVER)?;
+        link.SetPath(&HSTRING::from(std::env::current_exe()?.as_os_str()))?;
+        let file: IPersistFile = link.cast()?;
+        file.Save(&HSTRING::from(path.as_os_str()), true)?;
+    }
+    let icon = crate::apps::shell_icon(&path).context("Missing cached PNG")?;
+    for _ in 0..6 {
+        let path = path.clone();
+        let icon = icon.clone();
+        let start = Instant::now();
+        std::thread::spawn(move || -> Result<()> {
+            unsafe {
+                OleInitialize(None)?;
+                {
+                    let path = std::path::absolute(path)?;
+                    let meta = path.metadata()?;
+                    let item: IShellItem =
+                        SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None)?;
+                    let owner = Owner::at(POINT::default())?;
+                    let (_menu, actions) = quick_menu(&item, &path, meta.is_dir())?;
+                    ensure!(actions.contains_key("open") && actions.contains_key("properties"));
+                    let dpi = GetDpiForWindow(owner.0).max(96) as f32 / 96.;
+                    let panel = Panel::for_icon(&actions, dpi, &icon);
+                    ensure!(!panel.file_icon.is_invalid());
+                    let prepared = start.elapsed();
+                    let dc = GetDC(Some(owner.0));
+                    let mem = CreateCompatibleDC(Some(dc));
+                    let bitmap = CreateCompatibleBitmap(dc, panel.size.0, panel.size.1);
+                    let old = SelectObject(mem, bitmap.into());
+                    panel.paint(mem);
+                    let _ = GdiFlush();
+                    println!(
+                        "shortcut menu prepared {prepared:.1?}, painted {:.1?}",
+                        start.elapsed()
+                    );
+                    SelectObject(mem, old);
+                    let _ = DeleteObject(bitmap.into());
+                    let _ = DeleteDC(mem);
+                    ReleaseDC(Some(owner.0), dc);
+                }
+                OleUninitialize();
+            }
+            Ok(())
+        })
+        .join()
+        .unwrap()?;
+    }
+    Ok(())
 }

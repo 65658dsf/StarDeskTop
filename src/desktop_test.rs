@@ -1644,6 +1644,18 @@ fn update_ui_roundtrip() -> Result<()> {
     click(&mut d, "nav", "5")?;
     pump(&mut d, 550)?;
     snapshot(&mut d, "settings.png")?;
+    let h = d.main.hwnd.0 as usize;
+    ensure!(d.panel.hits[&h].iter().any(|hit| hit.name == "menuStyle"));
+    ensure!(d.panel.limit == 0. || d.panel.hits[&h].iter().any(|hit| hit.name == "scrollbar"));
+    d.panel.scroll = d.panel.limit;
+    d.panel.goal = d.panel.limit;
+    snapshot(&mut d, "settings-bottom.png")?;
+    for control in ["desktopIcons", "fetchDefaults", "quit"] {
+        ensure!(
+            d.panel.hits[&h].iter().any(|hit| hit.name == control),
+            "missing {control}"
+        );
+    }
     click(&mut d, "update", "show")?;
     pump(&mut d, 200)?;
     snapshot(&mut d, "updates.png")?;
@@ -1742,7 +1754,12 @@ fn autostart_ui_roundtrip() -> Result<()> {
     snapshot(&mut d, "settings-small.png")?;
     let controls = &d.panel.hits[&(h.0 as usize)];
     ensure!(controls.iter().any(|h| h.name == "quit"));
-    ensure!(controls
+    // The taller rows deliberately put the first desktop option above the
+    // footer on a short screen. Scroll back up before testing the control.
+    d.panel.scroll = d.panel.limit / 2.;
+    d.panel.goal = d.panel.scroll;
+    snapshot(&mut d, "settings-small-middle.png")?;
+    ensure!(d.panel.hits[&(h.0 as usize)]
         .iter()
         .any(|h| h.name == "autostart" && h.id == "toggle"));
     click(&mut d, "autostart", "normal")?;
@@ -2029,6 +2046,9 @@ fn desktop_roundtrip() -> Result<()> {
         pump(&mut d, 440)?;
         snapshot(&mut d, file)?;
         if page == 5 {
+            d.panel.scroll = d.panel.limit;
+            d.panel.goal = d.panel.limit;
+            snapshot(&mut d, "settings-bottom.png")?;
             for mode in ["hide", "show", "auto"] {
                 click(&mut d, "desktopIcons", mode)?;
                 pump(&mut d, 60)?;

@@ -26,6 +26,20 @@ foreach ($item in (Get-Content -LiteralPath 'scripts/media.json' -Raw | ConvertF
     $copy = Join-Path "$destination/Wallpapers/Default" $item.path
     if ((Get-FileHash -LiteralPath $copy).Hash -ne $item.sha256) { throw "Wrong downloaded wallpaper $copy" }
 }
+# Simulate a portable updater alongside an existing custom installation.
+# Extract into an isolated directory, without changing the registered path.
+$stage = Join-Path $testRoot ('.StarDesk-update-' + [guid]::NewGuid().ToString('N'))
+New-Item -Path $stage -ItemType Directory | Out-Null
+$stagedSetup = Join-Path $stage 'setup.exe'
+Copy-Item -LiteralPath $setup -Destination $stagedSetup
+$flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS','/STARDESKPORTABLE=1','/NOICONS',('/DIR="' + $stage + '"'))
+$p = Start-Process -FilePath $stagedSetup -WorkingDirectory $stage -ArgumentList $flags -WindowStyle Hidden -Wait -PassThru
+if ($p.ExitCode -or @(Get-ChildItem -LiteralPath $stage -Force).Count -ne 3) { throw 'Unexpected files during portable upgrade.' }
+foreach ($name in 'StarDesk.exe','StarDeskEngine.exe') {
+    if ((Get-FileHash -LiteralPath "$stage\$name").Hash -ne (Get-FileHash -LiteralPath "$reference\$name").Hash) {
+        throw "Portable installer extraction mismatch for $name"
+    }
+}
 $example = Join-Path $destination 'Wallpapers\Default\images\wind.png'
 $personal = Join-Path $destination 'Wallpapers\personal.txt'
 Remove-Item -LiteralPath $example

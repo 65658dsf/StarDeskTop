@@ -47,15 +47,16 @@ pub struct Release {
 }
 
 impl Release {
-    fn parse(body: &str) -> Result<Self> {
-        Self::parse_for(body, current_installation().1)
-    }
-    fn authorize(&self, installed: bool) -> Result<()> {
+    fn authorize(&self) -> Result<()> {
         ensure!(self.newer(), "只允许安装更新的正式版");
-        let suffix = if installed { "-setup.exe" } else { ".zip" };
+        let suffix = if self.installer() {
+            "-setup.exe"
+        } else {
+            ".zip"
+        };
         ensure!(
             self.filename == format!("StarDesk-{}-windows-x64{suffix}", self.version),
-            "更新包与安装方式不匹配"
+            "更新包名称不正确"
         );
         ensure!(
             stardesk_core::signature::verify(
@@ -72,40 +73,29 @@ impl Release {
     pub fn installer(&self) -> bool {
         self.filename.ends_with("-setup.exe")
     }
-    fn parse_for(body: &str, installed: bool) -> Result<Self> {
+    fn parse(body: &str) -> Result<Self> {
         let manifest: serde_json::Value =
             serde_json::from_str(body.trim_start_matches('\u{feff}'))?;
-        let mut release: Self = serde_json::from_value(manifest.clone())?;
-        version(&release.version)?;
+        let number = manifest["version"].as_str().context("缺少版本号")?;
+        version(number)?;
+        // Both editions prefer Setup. Only a missing installer allows the
+        // legacy ZIP fallback. Never downgrade on a malformed or bad signature.
+        let setup = manifest
+            .get("packages")
+            .and_then(|p| p.get("windows_installer"));
+        let (mut package, suffix) = match setup {
+            Some(entry) => (entry.clone(), "-setup.exe"),
+            None => (manifest.clone(), ".zip"),
+        };
+        package
+            .as_object_mut()
+            .context("更新包信息无效")?
+            .insert("version".into(), number.into());
+        let release: Self = serde_json::from_value(package)?;
         ensure!(
-            release.filename == format!("StarDesk-{}-windows-x64.zip", release.version),
+            release.filename == format!("StarDesk-{number}-windows-x64{suffix}"),
             "更新包名称不正确"
         );
-        if installed {
-            if let Some(package) = manifest
-                .get("packages")
-                .and_then(|p| p.get("windows_installer"))
-            {
-                #[derive(Deserialize)]
-                struct InstallPackage {
-                    filename: String,
-                    size: u64,
-                    sha256: String,
-                    #[serde(default)]
-                    signature: String,
-                }
-                let installer: InstallPackage = serde_json::from_value(package.clone())?;
-                ensure!(
-                    installer.filename
-                        == format!("StarDesk-{}-windows-x64-setup.exe", release.version),
-                    "安装包名称不正确"
-                );
-                release.filename = installer.filename;
-                release.size = installer.size;
-                release.sha256 = installer.sha256;
-                release.signature = installer.signature;
-            }
-        }
         ensure!(
             (1..=512 * 1024 * 1024).contains(&release.size)
                 && release.sha256.len() == 64
@@ -406,7 +396,7 @@ impl Controller {
                         let release = Release::parse(&net::text(response)?)
                             .context("更新信息无效，请稍后重试")?;
                         if release.newer() {
-                            release.authorize(current_installation().1)?;
+                            release.authorize()?;
                         }
                         Ok(Outcome::Checked(release))
                     }
@@ -614,7 +604,7 @@ mod tests {
             assert!(version(bad).is_err());
         }
         let mut release = Release::parse(&manifest().to_string())?;
-        assert!(release.authorize(false).is_err());
+        assert!(release.authorize().is_err());
         release.version = VERSION.into();
         assert!(!release.newer());
         for (field, value) in [
@@ -633,20 +623,25 @@ mod tests {
     }
 
     #[test]
-    fn installed_and_portable_updates_are_distinct() -> Result<()> {
+    fn prefer_installer_and_only_fall_back_when_absent() -> Result<()> {
         let mut data = manifest();
-        assert!(!Release::parse_for(&data.to_string(), true)?.installer());
+        assert!(!Release::parse(&data.to_string())?.installer());
         data["packages"] = serde_json::json!({"windows_installer": {
             "filename": "StarDesk-1.10.0-windows-x64-setup.exe",
             "size": 999,
             "sha256": "a".repeat(64)
         }});
-        assert!(!Release::parse_for(&data.to_string(), false)?.installer());
-        let setup = Release::parse_for(&data.to_string(), true)?;
+        let setup = Release::parse(&data.to_string())?;
         assert!(setup.installer());
         assert_eq!(setup.size, 999);
+        assert!(setup.authorize().is_err());
+        let mut only_installer = data.clone();
+        only_installer.as_object_mut().unwrap().remove("filename");
+        assert!(Release::parse(&only_installer.to_string())?.installer());
+        data["packages"]["windows_installer"]["filename"] = data["filename"].clone();
+        assert!(Release::parse(&data.to_string()).is_err());
         data["packages"]["windows_installer"]["filename"] = "../other.exe".into();
-        assert!(Release::parse_for(&data.to_string(), true).is_err());
+        assert!(Release::parse(&data.to_string()).is_err());
         Ok(())
     }
     #[test]

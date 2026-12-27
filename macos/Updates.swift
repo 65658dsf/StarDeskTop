@@ -133,7 +133,7 @@ final class Updates: ObservableObject {
             defer {
                 busy = false
                 if available && UserDefaults.standard.bool(forKey: "autoInstallUpdates") {
-                    download(installer: false, install: true, automatic: true)
+                    download(installer: true, install: true, automatic: true)
                 }
             }
             routes = await sources()
@@ -161,8 +161,19 @@ final class Updates: ObservableObject {
         #else
         let arch = "x64"
         #endif
-        let suffix = installer ? arch + ".pkg" : "universal.zip"
-        let key = installer ? "macos_\(arch)_installer" : "macos_portable"
+        // Preserve both architectures when updating a universal app in place.
+        let universal = install && (Bundle.main.executableArchitectures?.count ?? 1) > 1
+        let preferred = universal ? "universal" : arch
+        var candidates = [(String, String)]()
+        if installer || install {
+            candidates.append(("macos_\(preferred)_installer", preferred + ".pkg"))
+            if !universal { candidates.append(("macos_universal_installer", "universal.pkg")) }
+        }
+        if install || !installer { candidates.append(("macos_portable", "universal.zip")) }
+        guard let (key, suffix) = candidates.first(where: { release.packages[$0.0] != nil }) else {
+            message = "没有匹配的更新包。"
+            return
+        }
         guard let pkg = release.packages[key],
               pkg.filename == "StarDesk-\(release.version)-macos-" + suffix,
               (1...536870912).contains(pkg.size), pkg.sha256.count == 64 else {
@@ -176,7 +187,6 @@ final class Updates: ObservableObject {
         }
         let destination: URL?
         if install {
-            guard !installer else { return }
             destination = nil
         } else {
             let save = NSSavePanel()
@@ -206,7 +216,7 @@ final class Updates: ObservableObject {
                         message = "已下载，签名与 SHA-256 校验通过。"
                         NSWorkspace.shared.activateFileViewerSelecting([destination])
                     } else {
-                        await apply(file, version: release.version, automatic: automatic)
+                        await apply(file, version: release.version, installer: suffix.hasSuffix(".pkg"), automatic: automatic)
                     }
                     return
                 } catch { continue }
@@ -215,7 +225,7 @@ final class Updates: ObservableObject {
         }
     }
 
-    private func apply(_ zip: URL, version: String, automatic: Bool) async {
+    private func apply(_ package: URL, version: String, installer: Bool, automatic: Bool) async {
         let current = Bundle.main.bundleURL
         guard current.pathExtension == "app", !current.path.contains("/AppTranslocation/"),
               FileManager.default.isWritableFile(atPath: current.deletingLastPathComponent().path) else {
@@ -225,7 +235,7 @@ final class Updates: ObservableObject {
         do {
             message = "正在准备安装 " + version
             let next = try await Task.detached(priority: .utility) {
-                try AppUpgrade.prepare(zip, nextTo: current, version: version)
+                try AppUpgrade.prepare(package, nextTo: current, version: version, installer: installer)
             }.value
             var cleanup = true
             defer { if cleanup { try? FileManager.default.removeItem(at: next.deletingLastPathComponent()) } }

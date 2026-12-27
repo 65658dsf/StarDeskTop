@@ -2211,71 +2211,74 @@ impl Painter<'_, '_> {
                 cfg.tray,
             ),
         ];
-        // Keep the footer reachable at the default window size. Use scrolling
-        // only when the available height cannot fit the minimum row height.
+        // Keep the same geometry in the glass and control passes. The scroll
+        // thumb sits outside r, so the margins below are independent of overflow.
+        const ROW: f32 = 70.;
+        const HEADING: f32 = 40.;
+        const CARD_PAD: f32 = 8.;
+        const SECTION_GAP: f32 = 28.;
+        const TOP_PAD: f32 = 8.;
+        const FOOTER_GAP: f32 = 24.;
+        let margin = if w < 700. { 6. } else { 12. };
+        let (x, w) = (x + margin, w - 2. * margin);
+        let footer_wrap = if w < 660. && m.local { 48. } else { 0. };
         let appearance = rows.iter().position(|row| row.3 == "autostart").unwrap();
-        let stride = ((h - 154.) / rows.len() as f32).clamp(45., 70.);
-        let compact = ((54. - stride) * 0.25).max(0.);
-        let scroll = self.scroll_limit(35. * 2. + 17. + rows.len() as f32 * stride + 20. + 44. - h);
-        let mut y = top - scroll;
+        let content_height = TOP_PAD
+            + 2. * (HEADING + 2. * CARD_PAD)
+            + rows.len() as f32 * ROW
+            + SECTION_GAP
+            + FOOTER_GAP
+            + footer_wrap
+            + 40.
+            + 12.;
+        let mut y = top + TOP_PAD - self.scroll_limit(content_height - h);
         for (i, (icon, title, desc, key, on)) in rows.into_iter().enumerate() {
             if i == 0 || i == appearance {
                 if i == appearance {
-                    y += 17.;
+                    y += CARD_PAD + SECTION_GAP;
                 }
                 if !self.glass_pass {
                     self.label(
-                        [x + 5., y, w, 27.],
+                        [x + 5., y, w - 10., 27.],
                         if i == 0 { "外观" } else { "壁纸与桌面" },
                         16,
                         1,
                     );
                 }
-                y += 35.;
-                self.card(inset(
-                    [
-                        x,
-                        y,
-                        w,
-                        if i == 0 {
-                            appearance as f32 * stride
-                        } else {
-                            (rows.len() - appearance) as f32 * stride
-                        },
-                    ],
-                    1.,
-                ));
+                y += HEADING;
+                let count = if i == 0 {
+                    appearance
+                } else {
+                    rows.len() - appearance
+                };
+                self.card(inset([x, y, w, count as f32 * ROW + 2. * CARD_PAD], 1.));
+                y += CARD_PAD;
             } else if !self.glass_pass {
-                self.g.fill([x + 65., y, w - 89., 1.], 0., self.g.fg, 0.1);
+                self.g.fill([x + 68., y, w - 96., 1.], 0., self.g.fg, 0.1);
             }
             if self.glass_pass {
-                y += stride;
+                y += ROW;
                 continue;
             }
-            y += (stride - 70.) * 0.5;
-            self.g.icon(icon, x + 23., y + 25., 20., self.g.fg);
-            self.label([x + 63., y + 10. + compact, w - 225., 24.], title, 14, 1);
-            self.soft(
-                [
-                    x + 63.,
-                    y + 34. - compact,
-                    w - if key == "autostart" {
-                        343.
-                    } else if matches!(key, "desktopIcons" | "menuStyle") {
-                        322.
-                    } else {
-                        170.
-                    },
-                    24.,
-                ],
-                desc,
-            );
+            let text_width = w
+                - 68.
+                - 16.
+                - match key {
+                    "autostart" => 266.,
+                    "desktopIcons" | "menuStyle" => 250.,
+                    "opacity" => 160.,
+                    "system_accent" => 108.,
+                    _ => 72.,
+                };
+            self.g.icon(icon, x + 26., y + 25., 20., self.g.fg);
+            self.label([x + 68., y + 10., text_width, 24.], title, 14, 1);
+            self.soft([x + 68., y + 35., text_width, 24.], desc);
             match key {
                 "autostart" => {
                     use config::StartupLevel;
                     if m.autostart.failed && !m.autostart.busy() {
                         self.pill(
-                            [x + w - 106., y + 18., 83., 34.],
+                            [x + w - 111., y + 18., 83., 34.],
                             key,
                             "check",
                             "重试",
@@ -2283,7 +2286,7 @@ impl Painter<'_, '_> {
                         );
                     } else {
                         let selected = m.autostart.status.active.unwrap_or(cfg.startup_level);
-                        let start = x + w - 260.;
+                        let start = x + w - 266.;
                         self.g.fill([start, y + 16., 172., 38.], 19., DARK, 0.22);
                         for (offset, level, id, text) in [
                             (0., StartupLevel::Highest, "highest", "最高权限"),
@@ -2304,20 +2307,20 @@ impl Painter<'_, '_> {
                                 self.hit(r, key, id);
                             }
                         }
-                        self.toggle(x + w - 68., y + 23., on, key, "toggle");
+                        self.toggle(x + w - 72., y + 23., on, key, "toggle");
                     }
                 }
                 "system_accent" => {
                     if let Some(color) = m.accent {
-                        let r = [x + w - 104., y + 25., 20., 20.];
+                        let r = [x + w - 108., y + 25., 20., 20.];
                         self.g.fill(r, 10., color, 1.);
                         self.g.border(r, 10., WHITE, 0.5);
                     }
-                    self.toggle(x + w - 68., y + 23., on, "option", key);
+                    self.toggle(x + w - 72., y + 23., on, "option", key);
                 }
                 "desktopIcons" | "menuStyle" => {
                     use crate::config::{IconMode, MenuStyle};
-                    let start = x + w - 244.;
+                    let start = x + w - 250.;
                     self.g.fill([start, y + 16., 223., 38.], 19., DARK, 0.22);
                     let options = if key == "menuStyle" {
                         [
@@ -2348,34 +2351,46 @@ impl Painter<'_, '_> {
                     }
                 }
                 "opacity" => {
-                    self.button([x + w - 155., y + 18., 32., 32.], "opacity", "-5", "minus");
+                    self.button([x + w - 160., y + 18., 32., 32.], "opacity", "-5", "minus");
                     self.label(
-                        [x + w - 121., y + 18., 64., 32.],
+                        [x + w - 126., y + 18., 64., 32.],
                         &format!("{}%", cfg.opacity),
                         14,
                         3,
                     );
-                    self.button([x + w - 55., y + 18., 32., 32.], "opacity", "5", "plus");
+                    self.button([x + w - 60., y + 18., 32., 32.], "opacity", "5", "plus");
                 }
 
-                _ => self.toggle(x + w - 68., y + 23., on, "option", key),
+                _ => self.toggle(x + w - 72., y + 23., on, "option", key),
             }
-            y += (stride + 70.) * 0.5;
+            y += ROW;
         }
         if self.glass_pass {
             self.unclip();
             return;
         }
-        y += 20.;
+        y += CARD_PAD + FOOTER_GAP;
         self.g.icon("logo", x + 5., y + 4., 31., WHITE);
         self.soft(
-            [x + 48., y, w - 430., 39.],
+            [
+                x + 48.,
+                y,
+                if footer_wrap > 0. {
+                    w - 56.
+                } else if m.local {
+                    w - 440.
+                } else {
+                    w - 310.
+                },
+                39.,
+            ],
             concat!(
                 "StarDesk ",
                 env!("CARGO_PKG_VERSION"),
                 "    ·    NingMeng123"
             ),
         );
+        y += footer_wrap;
         let pos = if m.local { x + w - 378. } else { x + w - 246. };
         if m.fetching_defaults {
             self.label([pos, y, 130., 37.], "正在下载壁纸…", 13, 2);

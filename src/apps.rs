@@ -194,7 +194,7 @@ fn classify(p: &Path, name: &str) -> (Category, bool) {
     (infer(name, p), executable(p))
 }
 
-fn shell_icon(path: &Path) -> Option<String> {
+pub(crate) fn shell_icon(path: &Path) -> Option<String> {
     const SIZE: i32 = 32;
     let mut info = SHFILEINFOW::default();
     let mut pixels = unsafe {

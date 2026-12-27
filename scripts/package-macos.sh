@@ -90,5 +90,6 @@ EOF
     codesign --verify --strict "$payload/StarDesk.app"
     if [[ "$kind" = universal || "$binary" = "$(uname -m)" ]]; then
         "$payload/StarDesk.app/Contents/MacOS/StarDesk" --self-test
+        "$payload/StarDesk.app/Contents/MacOS/StarDesk" --test-upgrade "$PWD/dist/$prefix.pkg"
     fi
 done
