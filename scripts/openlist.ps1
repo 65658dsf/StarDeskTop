@@ -22,7 +22,7 @@ function Send-OpenListArchive([IO.FileInfo]$File, [hashtable]$UploadHeaders) {
     try {
         for ($index = 0; $index -lt $session.total_chunks; $index++) {
             # A resumed session may already have acknowledged contiguous chunks.
-            if ($index -lt $session.frontier) { continue }
+            if ($session.state -ne 'failed_retriable' -and $index -lt $session.frontier) { continue }
             $stream.Position = [long]$index * $chunkSize
             $count = [int][math]::Min([long]$chunkSize, $stream.Length - $stream.Position)
             $bytes = [byte[]]::new($count)
@@ -30,11 +30,18 @@ function Send-OpenListArchive([IO.FileInfo]$File, [hashtable]$UploadHeaders) {
             $part['X-Chunk-Index'] = [string]$index
             for ($attempt = 1; $attempt -le 5; $attempt++) {
                 # Chunk indices are idempotent, including after an edge timeout.
+                $reply = $null
                 try {
                     $reply = Invoke-RestMethod -Method Put -Uri "$endpoint/chunk" -Headers $part -ContentType 'application/octet-stream' -Body $bytes -MaximumRedirection 0 -TimeoutSec 90
                     $code = [int]$reply.code
                 } catch {
                     $code = [int]$_.Exception.Response.StatusCode
+                }
+                if ($reply.data.state -eq 'failed_retriable') {
+                    throw "Retry the OpenList session from the first chunk."
+                }
+                if ($reply.data.state -eq 'failed_permanent') {
+                    throw "OpenList refused the package."
                 }
                 if ($code -eq 200) { break }
                 if ($attempt -eq 5 -or ($code -lt 500 -and $code -notin 0,408,409,429)) {
@@ -55,6 +62,7 @@ function Send-OpenListArchive([IO.FileInfo]$File, [hashtable]$UploadHeaders) {
         $status = Invoke-RestMethod -Uri $statusUrl -Headers $auth -MaximumRedirection 0 -TimeoutSec 30
         if ($status.code -eq 200 -and $status.data.state -eq 'completed') { break }
         if ($status.code -ne 200 -or $status.data.state -ne 'receiving' -or [DateTime]::UtcNow -ge $deadline) {
+            if ($status.data.state -eq 'failed_permanent') { throw "OpenList refused the package." }
             throw "OpenList stopped processing the package (code $($status.code), state $($status.data.state))."
         }
         Start-Sleep -Seconds 3
@@ -102,14 +110,28 @@ function Publish-File([string]$name) {
         Overwrite = 'true'
     }
     if ($file.Length -gt 4MB) {
-        # Retrying an interrupted sync must not resend verified packages.
-        $info = Invoke-OpenListPost 'fs/get' @{path = "$folder/$name"}
-        if ($info.code -eq 200 -and $info.data.size -eq $file.Length) {
-            Confirm-PublicFile "$folder/$name" $file
-            Write-Output "Already verified $folder/$name"
-            return
+        # Init resumes a receiving session with matching hashes. OpenList
+        # restarts a failed_retriable session when chunk zero is sent again.
+        for ($round = 1; $round -le 3; $round++) {
+            try {
+                $info = Invoke-OpenListPost 'fs/get' @{path = "$folder/$name"}
+                if ($info.code -eq 200 -and $info.data.size -eq $file.Length) {
+                    Confirm-PublicFile "$folder/$name" $file
+                    Write-Output "Already verified $folder/$name"
+                    return
+                }
+                Write-Output "Sending $name (attempt $round/3)"
+                Send-OpenListArchive $file $headers
+                break
+            } catch {
+                if ($round -eq 3 -or $_.Exception.Message -eq 'OpenList refused the package.' -or
+                    [int]$_.Exception.Response.StatusCode -in 401,403) {
+                    throw "Could not upload $name on attempt $round. Check OpenList storage and network availability."
+                }
+                Write-Warning "Retrying $name after a storage or network failure."
+                Start-Sleep -Seconds (8 * $round)
+            }
         }
-        Send-OpenListArchive $file $headers
     } else {
         $result = Invoke-RestMethod -Uri "$origin/api/fs/put" -Method Put -Headers $headers -MaximumRedirection 0 -TimeoutSec 90 -InFile $file.FullName -ContentType 'application/octet-stream'
         if ($result.code -ne 200) { throw "OpenList upload failed for $name with code $($result.code)." }

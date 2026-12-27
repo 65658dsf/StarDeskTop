@@ -75,24 +75,10 @@ foreach ($path in $folders) {
 }
 if (!$folder) { throw 'Check the publishing account base path and public access to /xzn/StarDesktop.' }
 
-# Keep the credential inside the job. Use a single login and limit simultaneous
-# multipart sessions. Never publish a manifest for a partially synced release.
-$results = $names | ForEach-Object -Parallel {
-    $ErrorActionPreference = 'Stop'
-    $dist = $using:dist
-    $origin = $using:origin
-    $folder = $using:folder
-    $base = $using:base
-    $auth = $using:auth
-    $token = $auth.Authorization
-    $scriptPath = $using:helper
-    . $scriptPath
-    Publish-File $_
-} -ThrottleLimit 3 -AsJob
-$results | Wait-Job | Out-Null
-$results | Receive-Job -ErrorAction Stop
-if ($results.State -ne 'Completed' -or $results.ChildJobs.Count -ne @($names).Count) {
-    throw 'Not all packages were verified.'
+# The storage provider consumes a stream during upload. Write one package at
+# a time so multiple streams do not contend for the same upstream connection.
+foreach ($name in $names) {
+    Publish-File $name
 }
 Publish-File 'SHA256SUMS.txt'
 Publish-File 'latest.json'
