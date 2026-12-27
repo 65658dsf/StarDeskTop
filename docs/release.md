@@ -36,6 +36,6 @@ git push origin "v$version"
 
 ## 发布后检查
 
-OpenList 通过 Releases 挂载展示文件。GitHub 工作流只发布 GitHub Release，CNB 端需要同步同一标签和十个原始文件。工作流不再登录 OpenList 或写入存储桶。
+OpenList 通过 Releases 挂载展示文件。GitHub 正式发布后，[Sync CNB](https://github.com/65658dsf/StarDeskTop/actions/workflows/sync-cnb.yml) 会通过仓库密钥 `CNB_RELEASE_TRIGGER_TOKEN` 通知 CNB 校验签名并同步同一标签和十个原始文件。需要重试时，可在该工作流选择 **Run workflow**，填写已发布的标签。工作流不登录 OpenList，也不直接写入存储桶。
 
 正式发布后，`scripts/mirror.ps1` 以访客身份从两个挂载下载文件，逐个对比 SHA-256。一处尚未同步时会给出警告，两处均未通过则检查失败。可以在 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml) 选择 **Run workflow**，分支选 **main**，保持两项测试均未勾选，重新核对最新正式版。此操作不会重新发布。

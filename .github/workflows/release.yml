@@ -110,6 +110,16 @@ jobs:
             dist/StarDesk-*-macos-*.pkg
 
   publish:
+    name: Notify CNB
+    needs: publish-github
+    if: github.repository == '65658dsf/StarDeskTop' && github.event_name == 'push'
+    uses: ./.github/workflows/sync-cnb.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      CNB_RELEASE_TRIGGER_TOKEN: ${{ secrets.CNB_RELEASE_TRIGGER_TOKEN }}
+
+  publish-github:
     name: Verify all packages and prepare release
     needs: [windows, macos]
     runs-on: ubuntu-latest

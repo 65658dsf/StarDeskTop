@@ -1,0 +1,158 @@
+name: Sync CNB
+
+on:
+  # Release publishes using GITHUB_TOKEN, so call this directly after publishing.
+  workflow_call:
+    inputs:
+      tag:
+        type: string
+        required: true
+    secrets:
+      CNB_RELEASE_TRIGGER_TOKEN:
+        required: true
+  release:
+    types: [published, released]
+  # A tag cut from an older checkout may still run the previous Release workflow.
+  workflow_run:
+    workflows: [Release]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: '已在 GitHub 发布的正式版标签，例如 v1.0.3'
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    name: Sync signed release to CNB
+    if: >-
+      github.repository == '65658dsf/StarDeskTop' &&
+      (github.event_name != 'release' || (!github.event.release.draft && !github.event.release.prerelease)) &&
+      (github.event_name != 'workflow_dispatch' || github.ref == 'refs/heads/main') &&
+      (github.event_name != 'workflow_run' ||
+       (github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository &&
+        github.event.workflow_run.path == '.github/workflows/release.yml'))
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      # No checkout. In particular, never execute code from a workflow_run payload.
+      - name: Resolve the public stable tag and wait for all release assets
+        id: release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ inputs.tag || github.event.release.tag_name || github.event.workflow_run.head_branch }}
+          UPSTREAM_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          repo="repos/$GITHUB_REPOSITORY"
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+            [[ "$UPSTREAM_SHA" =~ ^[0-9a-f]{40}$ ]]
+            caller=$(gh api "$repo/contents/.github/workflows/release.yml?ref=$UPSTREAM_SHA" --jq .content | base64 -d)
+            if grep -Fq 'uses: ./.github/workflows/sync-cnb.yml' <<< "$caller"; then
+              echo "Release already has a dedicated sync job."
+              exit 0
+            fi
+          fi
+          if [[ ! "$TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]; then
+            echo "Only stable vX.Y.Z tags are mirrored."
+            if [[ "$GITHUB_EVENT_NAME" == workflow_dispatch ]]; then exit 1; fi
+            exit 0
+          fi
+          sha=$(gh api "$repo/commits/$TAG" --jq .sha)
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]]
+          if [[ "$GITHUB_EVENT_NAME" == workflow_run && "$UPSTREAM_SHA" != "$sha" ]]; then
+            echo "Ignoring an unrelated build."
+            exit 0
+          fi
+          for attempt in {1..12}; do
+            if gh api "$repo/releases/tags/$TAG" > "$RUNNER_TEMP/release.json"; then
+              if ! jq -e --arg tag "$TAG" '.tag_name == $tag and .published_at != null and .draft == false and .prerelease == false' "$RUNNER_TEMP/release.json" >/dev/null; then
+                echo "Skipping a draft or prerelease."
+                exit 0
+              fi
+              if jq -e --arg version "${TAG#v}" '
+                ("StarDesk-" + $version + "-") as $prefix |
+                [.assets[] | select(.state == "uploaded" and .size > 0) | .name] as $names |
+                (if ($version | split(".") | map(tonumber)) >= [1,0,4] then
+                  [($prefix + "windows-x86.zip"), ($prefix + "windows-x86-setup.exe")]
+                 else [] end) as $x86 |
+                $x86 + ["latest.json", "SHA256SUMS.txt", ($prefix + "windows-x64.zip"),
+                 ($prefix + "windows-x64-setup.exe"), ($prefix + "macos-universal.zip"),
+                 ($prefix + "macos-arm64.pkg"), ($prefix + "macos-x64.pkg"),
+                 ($prefix + "macos-universal.pkg")] - $names == []' "$RUNNER_TEMP/release.json" >/dev/null; then
+                echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+                echo "sha=$sha" >> "$GITHUB_OUTPUT"
+                exit 0
+              fi
+            elif [[ "$GITHUB_EVENT_NAME" == workflow_run ]]; then
+              echo "No published release for this legacy build."
+              exit 0
+            fi
+            sleep 10
+          done
+          echo "::error::GitHub release is incomplete or unavailable."
+          exit 1
+
+      - name: Trigger the locked CNB pipeline and check the result
+        if: steps.release.outputs.tag != ''
+        env:
+          TRIGGER_TOKEN: ${{ secrets.CNB_RELEASE_TRIGGER_TOKEN }}
+          TAG: ${{ steps.release.outputs.tag }}
+          SHA: ${{ steps.release.outputs.sha }}
+        run: |
+          python3 -I - <<'PY'
+          import http.client, json, os, re, time
+          from pathlib import Path
+
+          repo = 'xzncraft/StarDeskTop'
+          token = os.environ.pop('TRIGGER_TOKEN')
+          if not token:
+              raise SystemExit('Missing CNB_RELEASE_TRIGGER_TOKEN')
+
+          def api(path, data=None):
+              conn = http.client.HTTPSConnection('api.cnb.cool', timeout=30)
+              try:
+                  conn.request('POST' if data else 'GET', f'/{repo}/-/build/{path}',
+                               json.dumps(data) if data else None,
+                               {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json',
+                                'Accept': 'application/vnd.cnb.api+json'})
+                  response = conn.getresponse()
+                  if response.status != 200:
+                      raise SystemExit(f'CNB request failed (HTTP {response.status})')
+                  return json.load(response)
+              finally:
+                  conn.close()
+
+          tag = os.environ['TAG']
+          run = api('start', {
+              'event': 'api_trigger_release', 'branch': 'main', 'sync': 'false',
+              'title': f'GitHub Release {tag}',
+              'env': {'STARDESK_VERSION': tag, 'STARDESK_SHA': os.environ['SHA']},
+          })
+          sn = run.get('sn', '')
+          if run.get('success') is not True or not re.fullmatch(r'[A-Za-z0-9_-]+', sn):
+              raise SystemExit('CNB did not accept the build')
+          url = f'https://cnb.cool/{repo}/-/build/logs/{sn}'
+          print(url, flush=True)
+          with Path(os.environ['GITHUB_STEP_SUMMARY']).open('a') as summary:
+              print(f'[{tag} · CNB 构建记录]({url})', file=summary)
+
+          for _ in range(100):
+              time.sleep(8)
+              try:
+                  status = api('status/' + sn)['status'].lower()
+              except (OSError, http.client.HTTPException):
+                  continue
+              print('CNB:', status, flush=True)
+              if status in {'success', 'succeeded', 'passed'}:
+                  break
+              if status in {'fail', 'failed', 'failure', 'error', 'cancelled', 'canceled', 'timeout'}:
+                  raise SystemExit('CNB build failed, see the build log above')
+          else:
+              raise SystemExit('Timed out waiting for CNB')
+          PY
