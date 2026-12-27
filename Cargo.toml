@@ -1,6 +1,6 @@
 [package]
 name = "stardesk"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2021"
 authors = ["NingMeng123"]
 description = "Windows 与 macOS 动态壁纸、桌面组件与图标分组"

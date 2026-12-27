@@ -1,6 +1,6 @@
 # 默认壁纸
 
-发布包将静态图片放在 `Wallpapers/Default/images`，将动态视频和封面放在 `Wallpapers/Default/videos`。删除后刷新即可，重启不会自动补回。需要恢复时可从便携包提取原文件。
+从 1.0.3 开始，安装时或便携版首次启动时从 [OSS](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载。图片放在 `Wallpapers/Default/images`，视频和封面放在 `Wallpapers/Default/videos`。删除后刷新即可，重启不会自动补回。需要恢复时在设置中点「补齐默认壁纸」。
 
 ## 柠柠 · 星光花嫁 4K
 
@@ -10,7 +10,7 @@
 
 [原视频](../ui/videos/ningning-bridal.mp4) · H.264 MP4 · 3840 × 2160 · 60 帧/秒 · 16 秒 · 无声
 
-角色沿用柠柠的柠檬黄、叶绿和奶白配色。使用内置 ImageGen 绘制主画面、闭眼表情与背景，借助 [gpt-anime-denoise](https://github.com/CXP-2024/gpt-anime-denoise) 和 Real-ESRGAN 降噪、超分辨率放大，再分层渲染发束、薄纱、花瓣、流星和水面。视频与封面随程序内置，播放时无需安装这些制作工具。
+角色沿用柠柠的柠檬黄、叶绿和奶白配色。使用内置 ImageGen 绘制主画面、闭眼表情与背景，借助 [gpt-anime-denoise](https://github.com/CXP-2024/gpt-anime-denoise) 和 Real-ESRGAN 降噪、超分辨率放大，再分层渲染发束、薄纱、花瓣、流星和水面。视频与封面单独下载，播放时无需安装这些制作工具。
 
 ## 五张静态壁纸
 

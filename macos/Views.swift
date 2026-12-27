@@ -151,7 +151,10 @@ struct MainView: View {
                         Button(action: desk.reload) { Image(systemName: "arrow.clockwise") }.help("重新读取壁纸")
                     }
                     ScrollView {
-                        if desk.matching.isEmpty { Text("没有符合条件的壁纸").foregroundStyle(.secondary).padding(30) }
+                        if desk.walls.isEmpty {
+                            if desk.fetchingDefaults { ProgressView("正在下载默认壁纸…").padding(30) }
+                            else { Button("下载默认壁纸", action: desk.fetchDefaults).padding(30) }
+                        } else if desk.matching.isEmpty { Text("没有符合条件的壁纸").foregroundStyle(.secondary).padding(30) }
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 152, maximum: 288),spacing: 14)], spacing: 18) {
                             ForEach(desk.matching) { wall in tile(wall) }
                         }.padding(2)
@@ -245,6 +248,10 @@ struct SettingsView: View {
                 Divider()
                 Text("壁纸文件").font(.title2.bold())
                 Text("删除 Default 中的文件后，刷新壁纸库即可。导入的副本单独存放在 Imports 中。")
+                HStack {
+                    Button("补齐默认壁纸", action: desk.fetchDefaults).disabled(desk.fetchingDefaults)
+                    Text(desk.downloadNotice).foregroundStyle(.secondary)
+                }
                 Text(Library.writable.path).textSelection(.enabled).foregroundStyle(.secondary)
                 HStack {
                     Button("打开默认壁纸目录") { NSWorkspace.shared.open(Library.root.appendingPathComponent("Default")) }

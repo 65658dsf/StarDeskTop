@@ -53,12 +53,72 @@ final class Updates: ObservableObject {
         request.httpBody = try JSONEncoder().encode(["path": folder + name])
         let (data, _) = try await session.data(for: request)
         let listing = try JSONDecoder().decode(Listing.self, from: data)
-        guard listing.code == 200, listing.data?.name == name else { throw URLError(.fileDoesNotExist) }
+        guard listing.code == 200, listing.data?.name == (name as NSString).lastPathComponent else { throw URLError(.fileDoesNotExist) }
         var components = URLComponents(string: mirror + "/d" + folder + name)!
         if let sign = listing.data?.sign, !sign.isEmpty { components.queryItems = [URLQueryItem(name: "sign", value: sign)] }
         guard let address = components.url else { throw URLError(.badURL) }
         return address
     }
+    private nonisolated static func verify(_ file: URL, size expected: Int, digest sha256: String) throws {
+        let handle = try FileHandle(forReadingFrom: file)
+        defer { try? handle.close() }
+        var digest = SHA256(), size = 0
+        while let part = try handle.read(upToCount: 1024 * 1024), !part.isEmpty {
+            size += part.count
+            guard size <= expected else { throw URLError(.dataLengthExceedsMaximum) }
+            digest.update(data: part)
+        }
+        let hex = digest.finalize().map { String(format: "%02x",$0) }.joined()
+        guard size == expected && hex == sha256 else { throw URLError(.badServerResponse) }
+    }
+
+    // Both the installer and first portable launch use this same catalog.
+    func fetchDefaults(in folder: URL, onFile: () -> Void) async throws -> Int {
+        let fm = FileManager.default
+        let catalog = try MediaCatalog.read()
+        let root = folder.appendingPathComponent("Default")
+        let missing = catalog.files.filter { !fm.fileExists(atPath: root.appendingPathComponent($0.path).path) }
+        if missing.isEmpty { return 0 }
+        var order: [Bool]
+        switch UserDefaults.standard.string(forKey: "downloadSource") {
+        case "中国大陆": order = [true]
+        case "GitHub": order = [false]
+        default: order = [true, false]
+        }
+        for item in missing {
+            let target = root.appendingPathComponent(item.path)
+            let dir = target.deletingLastPathComponent()
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            var saved = false
+            for (idx, mainland) in order.enumerated() {
+                do {
+                    let url: URL
+                    if mainland {
+                        url = try await address(catalog.folder + "/" + item.path, version: nil, mainland: true)
+                    } else {
+                        url = URL(string: "https://raw.githubusercontent.com/65658dsf/StarDeskTop/\(catalog.revision)/ui/\(item.path)")!
+                    }
+                    let (temp,response) = try await session.download(for: URLRequest(url: url, timeoutInterval: 15))
+                    defer { try? fm.removeItem(at: temp) }
+                    guard (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
+                    try await Task.detached(priority: .utility) {
+                        let staged = dir.appendingPathComponent("." + UUID().uuidString + ".part")
+                        try fm.moveItem(at: temp, to: staged)
+                        defer { try? fm.removeItem(at: staged) }
+                        try Self.verify(staged, size: item.size, digest: item.sha256)
+                        try fm.moveItem(at: staged, to: target)
+                    }.value
+                    if idx != 0 { order.swapAt(0, idx) }
+                    saved = true
+                    onFile()
+                    break
+                } catch { continue }
+            }
+            if !saved { throw URLError(.cannotLoadFromNetwork) }
+        }
+        return missing.count
+    }
+
     func check() {
         guard !busy else { return }
         busy = true
@@ -131,16 +191,7 @@ final class Updates: ObservableObject {
                     defer { try? FileManager.default.removeItem(at: file) }
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
                     try await Task.detached(priority: .utility) {
-                        let handle = try FileHandle(forReadingFrom: file)
-                        defer { try? handle.close() }
-                        var digest = SHA256(), size = 0
-                        while let part = try handle.read(upToCount: 1024 * 1024), !part.isEmpty {
-                            size += part.count
-                            guard size <= pkg.size else { throw URLError(.dataLengthExceedsMaximum) }
-                            digest.update(data: part)
-                        }
-                        let hex = digest.finalize().map { String(format: "%02x",$0) }.joined()
-                        guard size == pkg.size && hex == pkg.sha256 else { throw URLError(.badServerResponse) }
+                        try Self.verify(file, size: pkg.size, digest: pkg.sha256)
                         guard let destination else { return }
                         if FileManager.default.fileExists(atPath: destination.path) {
                             _ = try FileManager.default.replaceItemAt(destination, withItemAt: file)

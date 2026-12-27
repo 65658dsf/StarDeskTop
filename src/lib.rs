@@ -2,6 +2,9 @@
 use std::path::{Path, PathBuf};
 
 pub mod classification;
+
+/// Only the media inventory and hashes ship in the clients.
+pub const MEDIA: &str = include_str!("../scripts/media.json");
 #[cfg(target_os = "macos")]
 mod mac_bridge;
 #[cfg(target_os = "macos")]

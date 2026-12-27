@@ -9,7 +9,9 @@
 | Windows x64 | `windows-x64-setup.exe` | `windows-x64.zip` |
 | macOS 13 及以上 | Apple 芯片选 `macos-arm64.pkg`，Intel 选 `macos-x64.pkg`，两者通用选 `macos-universal.pkg` | `macos-universal.zip` |
 
-**管理默认素材**。程序旁的 `Wallpapers/Default/images` 存放五张图片，`Wallpapers/Default/videos` 存放 MP4 和同名封面。删除不需要的素材后，刷新壁纸库或重启，程序不会补回。需要恢复时从同版本 ZIP 中提取对应文件。请保留 `Wallpapers` 下的个人导入内容。
+**下载默认壁纸** 1.0.3 起，安装包和便携包只包含程序和文档。Windows 安装时默认勾选「下载默认壁纸」，可以取消。Mac 安装到用户目录后尝试下载。便携版首次启动时自动下载，已有默认目录的用户会保留原样。没有网络仍可使用自己的壁纸。
+
+**删除与恢复** 五张静态图放在 `Wallpapers/Default/images`，4K 视频和封面放在 `Wallpapers/Default/videos`，共约 48 MiB。删除后刷新即可，升级和重启都不会补回。想恢复或下载中断时，在设置中点「补齐默认壁纸」，已存在的文件会跳过。下载会先检查大小和 SHA-256，校验通过才写入正式文件。自动线路优先从 [OSS 默认壁纸目录](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载，失败时可从项目固定版本的 GitHub 原文件获取。指定线路时只使用所选来源。
 
 ### macOS
 
@@ -17,7 +19,7 @@
 2. **选择壁纸**。可导入图片、GIF、系统支持的 MP4、MOV、M4V、视频型 MPKG 或指向本地媒体的 `project.json`。应用后在各显示器独立于管理窗口播放。关闭窗口后仍可从菜单栏的星光图标管理，点「恢复原桌面」可撤下壁纸。
 3. **布置桌面**。「桌面组件」提供时钟、日历、便签和内存、磁盘状态。「图标整理」需要桌面目录的读取权限，右键可以调整分组。打开分组开关即可把它放到桌面，访达原图标会保留。
 
-导入副本保存在 `Wallpapers/Imports`。程序目录不可写时使用 `~/Library/Application Support/StarDesk/Wallpapers/Imports`。应用内更新会从通用 ZIP 里取出 `StarDesk.app`，替换当前路径下的应用。也可以手动下载匹配处理器的安装包或通用 ZIP。重新运行 PKG 会恢复默认媒体。当前 Mac 发行包没有 Apple Developer ID 签名或公证，macOS 可能阻止打开。
+导入副本保存在 `Wallpapers/Imports`。程序目录不可写时使用 `~/Library/Application Support/StarDesk/Wallpapers/Imports`。应用内更新会从通用 ZIP 里取出 `StarDesk.app`，替换当前路径下的应用。也可以手动下载匹配处理器的安装包或通用 ZIP。当前 Mac 发行包没有 Apple Developer ID 签名或公证，macOS 可能阻止打开。
 
 ### Windows
 
@@ -31,7 +33,7 @@
 - **Mac** 打开「设置 → 软件更新」。启动时检查新版本，更新时保留应用所在位置和旁边的壁纸目录。若应用位于只读磁盘或系统隔离路径，先将整个文件夹移到可写位置。
 - **自己决定安装时间** 可关闭「自动安装更新」，保留自动检查。发现新版后点「下载并安装」。Windows 也可先点「仅下载」，稍后点「立即安装」。关闭自动检查会同时关闭自动安装。
 
-> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.0.2。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。1.0.0 还需从 ZIP 复制 `Wallpapers/Default`。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
+> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.0.3。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。从 1.0.0 升级后如缺少默认壁纸，请在设置中补齐。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
 
 | 下载线路 | 何时使用 |
 | --- | --- |

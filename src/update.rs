@@ -1,6 +1,7 @@
 //! Stable releases. Only the two configured origins can supply
 //! updates. A manifest never chooses a URL, local path or executable.
 pub mod install;
+pub mod media;
 mod net;
 use crate::config::UpdateSource;
 use anyhow::{bail, ensure, Context, Result};
@@ -153,38 +154,44 @@ impl Route {
             Self::Mainland => {
                 for folder in FOLDERS {
                     let path = format!("{folder}/{filename}");
-                    let body = serde_json::json!({"path":path}).to_string();
-                    let info: serde_json::Value = serde_json::from_str(&net::text(net::request(
-                        MIRROR,
-                        "/api/fs/get",
-                        Some(&body),
-                        7000,
-                    )?)?)?;
-                    if info["code"] != 200 {
-                        continue;
+                    if let Some(response) = open_mirror(&path, filename, timeout)? {
+                        return Ok(response);
                     }
-                    ensure!(
-                        info["data"]["name"] == filename && info["data"]["is_dir"] == false,
-                        "镜像文件名不匹配"
-                    );
-                    let mut url = format!("/d{path}");
-                    if let Some(sign) = info["data"]["sign"].as_str().filter(|s| !s.is_empty()) {
-                        ensure!(
-                            sign.len() <= 1024
-                                && sign
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b"-_:=".contains(&b)),
-                            "下载签名格式错误"
-                        );
-                        url.push_str("?sign=");
-                        url.push_str(sign);
-                    }
-                    return net::request(MIRROR, &url, None, timeout);
                 }
                 bail!("大陆镜像暂未同步")
             }
         }
     }
+}
+
+fn open_mirror(path: &str, filename: &str, timeout: i32) -> Result<Option<net::Response>> {
+    let body = serde_json::json!({"path":path}).to_string();
+    let info: serde_json::Value = serde_json::from_str(&net::text(net::request(
+        MIRROR,
+        "/api/fs/get",
+        Some(&body),
+        7000,
+    )?)?)?;
+    if info["code"] != 200 {
+        return Ok(None);
+    }
+    ensure!(
+        info["data"]["name"] == filename && info["data"]["is_dir"] == false,
+        "镜像文件名不匹配"
+    );
+    let mut url = format!("/d{path}");
+    if let Some(sign) = info["data"]["sign"].as_str().filter(|s| !s.is_empty()) {
+        ensure!(
+            sign.len() <= 1024
+                && sign
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_:=".contains(&b)),
+            "下载签名格式错误"
+        );
+        url.push_str("?sign=");
+        url.push_str(sign);
+    }
+    net::request(MIRROR, &url, None, timeout).map(Some)
 }
 
 struct Partial(PathBuf);

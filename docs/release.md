@@ -15,8 +15,8 @@ git push origin "v$version"
 
 - **Windows** 运行 Rust 检查和测试，生成便携 ZIP 与安装 EXE。在隔离的构建机上静默安装、比对文件、验证自定义安装路径记忆，模拟用户删除默认素材后升级，最后检查卸载会保留个人文件。
 - **macOS** 正式发布使用 Intel 构建机，完整试跑使用 Apple 芯片构建机。两者都分别编译 arm64 和 x86_64，合并通用程序。构建三个 PKG 和一个通用 ZIP，检查架构、应用本地签名和安装内容，验证原位替换与回退，运行程序自检，安装通用 PKG 并验证五个页面和桌面播放器的启动与退出。发布包未使用 Developer ID 签名或公证。
-- **发布** 使用 Python 3.11 或更高版本运行 `scripts/release.py --sign`，逐份检查 ZIP 内容和媒体文件，生成 `SHA256SUMS.txt` 与 `latest.json`。清单顶层保留 Windows 便携版字段，`packages` 包含全部六个包。发布说明来自 `docs/releases/版本号.md`。
-- **素材清单** 存放在 `scripts/media.txt`，对应 `ui/` 目录中的文件。增删默认壁纸时请同步修改 `src/lib.rs` 和 Mac 自检数量。两个平台均从空目录打包，勿把本地 `dist` 整个目录上传。
+- **发布** 使用 Python 3.11 或更高版本运行 `scripts/release.py --sign`，检查 ZIP 仅包含程序与文档，并核对仓库中的媒体文件，生成 `SHA256SUMS.txt` 与 `latest.json`。清单顶层保留 Windows 便携版字段，`packages` 包含全部六个包。发布说明来自 `docs/releases/版本号.md`。
+- **素材清单** 存放在 `scripts/media.json`，程序仅内置路径、大小、校验值和备用的 GitHub 提交号。维护者手动将 `ui/images` 和 `ui/videos` 清单中的七个原文件分别放进 [Wallpapers/Default](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下的 `images` 和 `videos`。更新素材时使用新文件名，并更新清单、备用提交号、`src/lib.rs` 和 Mac 自检。发布工作流只同步安装包、便携包和版本信息。两个平台均从空目录打包，勿把本地 `dist` 整个目录上传。
 
 ## 更新签名
 

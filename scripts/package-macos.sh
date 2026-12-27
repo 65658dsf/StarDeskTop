@@ -28,11 +28,9 @@ for size in 16 32 128 256 512; do
     sips -z "$((size*2))" "$((size*2))" "$work/art.png" --out "$work/StarDesk.iconset/icon_$size""x$size@2x.png" >/dev/null
 done
 iconutil -c icns "$work/StarDesk.iconset" -o "$app/Contents/Resources/StarDesk.icns"
-while IFS= read -r media; do
-    target="$stage/Wallpapers/Default/$media"
-    mkdir -p "$(dirname "$target")"
-    cp "ui/$media" "$target"
-done < scripts/media.txt
+mkdir -p "$work/hooks"
+cp scripts/macos-postinstall "$work/hooks/postinstall"
+chmod 755 "$work/hooks/postinstall"
 cp docs/{usage.md,Lucide-LICENSE.txt,ThirdPartyNotices.txt} "$stage/"
 for cpu in arm64 x86_64; do
     triple=x86_64-apple-darwin
@@ -71,7 +69,7 @@ for kind in arm64 x64 universal; do
     mkdir "$dest"
     pkgbuild --analyze --root "$stage" "$dest/components.plist"
     plutil -replace 0.BundleIsRelocatable -bool false "$dest/components.plist"
-    pkgbuild --root "$stage" --component-plist "$dest/components.plist" --identifier cn.xzncraft.StarDesk.pkg \
+    pkgbuild --root "$stage" --scripts "$work/hooks" --component-plist "$dest/components.plist" --identifier cn.xzncraft.StarDesk.pkg \
         --version "$version" --install-location /Applications/StarDesk "$dest/application.pkg"
     cat > "$dest/Distribution.xml" <<EOF
 <installer-gui-script minSpecVersion="2">
@@ -88,7 +86,7 @@ EOF
     pkgutil --expand-full "dist/$prefix.pkg" "$dest/expanded"
     payload="$dest/expanded/application.pkg/Payload"
     cmp "$exe" "$payload/StarDesk.app/Contents/MacOS/StarDesk"
-    diff -rq "$stage/Wallpapers" "$payload/Wallpapers"
+    test ! -e "$payload/Wallpapers"
     codesign --verify --strict "$payload/StarDesk.app"
     if [[ "$kind" = universal || "$binary" = "$(uname -m)" ]]; then
         "$payload/StarDesk.app/Contents/MacOS/StarDesk" --self-test

@@ -9,6 +9,7 @@ installer -pkg "$pkg" -target CurrentUserHomeDirectory
 cd "$HOME/Applications/StarDesk"
 codesign --verify --strict StarDesk.app
 exe=StarDesk.app/Contents/MacOS/StarDesk
+test -s Wallpapers/Default/videos/ningning-bridal.mp4
 "$exe" --self-test
 if [[ "$(uname -m)" = arm64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
     arch -x86_64 "$exe" --self-test

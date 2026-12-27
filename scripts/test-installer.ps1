@@ -9,7 +9,7 @@ $destination = Join-Path $testRoot '自定义 StarDesk'
 $reference = Join-Path $testRoot 'portable'
 Expand-Archive -Path 'dist\StarDesk-*-windows-x64.zip' -DestinationPath $reference
 function Invoke-Setup([switch]$Remember) {
-    $flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS')
+    $flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/TASKS=wallpapers','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS')
     if (!$Remember) { $flags += ('/DIR="' + $destination + '"') }
     $p = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList $flags
     if ($p.ExitCode) { throw "Installer returned $($p.ExitCode)" }
@@ -20,6 +20,11 @@ foreach ($file in Get-ChildItem -LiteralPath $reference -File -Recurse) {
     if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
         throw "Installation mismatch for $copy"
     }
+}
+if (Test-Path -LiteralPath (Join-Path $reference 'Wallpapers')) { throw 'Portable archive includes media.' }
+foreach ($item in (Get-Content -LiteralPath 'scripts/media.json' -Raw | ConvertFrom-Json).files) {
+    $copy = Join-Path "$destination/Wallpapers/Default" $item.path
+    if ((Get-FileHash -LiteralPath $copy).Hash -ne $item.sha256) { throw "Wrong downloaded wallpaper $copy" }
 }
 $example = Join-Path $destination 'Wallpapers\Default\images\wind.png'
 $personal = Join-Path $destination 'Wallpapers\personal.txt'

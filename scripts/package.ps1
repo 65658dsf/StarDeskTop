@@ -26,11 +26,6 @@ try {
     foreach ($name in 'usage.md','Lucide-LICENSE.txt','ThirdPartyNotices.txt') {
         Copy-Item -LiteralPath "docs\$name" -Destination $stage
     }
-    foreach ($name in Get-Content -LiteralPath 'scripts\media.txt') {
-        $dest = Join-Path $stage "Wallpapers\Default\$name"
-        New-Item -ItemType Directory -Path (Split-Path $dest) -Force | Out-Null
-        Copy-Item -LiteralPath "ui\$name" -Destination $dest
-    }
     $prefix = "StarDesk-$version-windows-x64"
     $zip = Join-Path $out "$prefix.zip"
     Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal -Force

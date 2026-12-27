@@ -356,6 +356,7 @@ pub struct Model<'a> {
     pub accent: Option<u32>,
     pub autostart: &'a crate::autostart::Controller,
     pub updates: &'a crate::update::Controller,
+    pub fetching_defaults: bool,
     pub scene_preview: Option<crate::media::ScenePreview>,
     pub cfg: &'a Config,
     pub walls: &'a [Wall],
@@ -1382,7 +1383,27 @@ impl Painter<'_, '_> {
         let rows = walls.len().div_ceil(cols);
         let scroll = self.scroll_limit(rows as f32 * step - area[3] - 10.);
         self.clip(area);
-        if walls.is_empty() {
+        if walls.is_empty() && page == 0 && query.is_empty() && self.u.filter == 0 {
+            let cx = area[0] + area[2] * 0.5;
+            let cy = area[1] + area[3] * 0.5;
+            if self.m.fetching_defaults {
+                self.label(area, "正在下载默认壁纸，也可以直接导入本地文件", 14, 2);
+            } else {
+                self.label(
+                    [area[0], cy - 42., area[2], 30.],
+                    "这里还没有壁纸，可以导入本地文件或下载默认壁纸",
+                    14,
+                    2,
+                );
+                self.pill(
+                    [cx - 85., cy + 4., 170., 36.],
+                    "fetchDefaults",
+                    "",
+                    "下载默认壁纸",
+                    true,
+                );
+            }
+        } else if walls.is_empty() {
             self.label(
                 area,
                 if query.is_empty() {
@@ -2348,13 +2369,25 @@ impl Painter<'_, '_> {
         y += 20.;
         self.g.icon("logo", x + 5., y + 4., 31., WHITE);
         self.soft(
-            [x + 48., y, w - 300., 39.],
+            [x + 48., y, w - 430., 39.],
             concat!(
                 "StarDesk ",
                 env!("CARGO_PKG_VERSION"),
                 "    ·    NingMeng123"
             ),
         );
+        let pos = if m.local { x + w - 378. } else { x + w - 246. };
+        if m.fetching_defaults {
+            self.label([pos, y, 130., 37.], "正在下载壁纸…", 13, 2);
+        } else {
+            self.pill(
+                [pos, y, 130., 37.],
+                "fetchDefaults",
+                "",
+                "补齐默认壁纸",
+                false,
+            );
+        }
         if m.local {
             self.pill(
                 [x + w - 237., y, 120., 37.],

@@ -72,6 +72,13 @@ enum StarDesk {
         let prefs = UserDefaults.standard
         prefs.register(defaults: ["autoInstallUpdates": (prefs.object(forKey: "automaticUpdates") as? Bool) ?? true])
         let args = CommandLine.arguments
+        if args.count == 2 && args[1] == "--install-wallpapers" {
+            if MediaCatalog.firstUse(Library.adjacent) {
+                do { _ = try await Updates().fetchDefaults(in: Library.adjacent, onFile: {}) }
+                catch { exit(1) }
+            }
+            return
+        }
         if args.count == 3 && args[1] == "--test-upgrade" {
             try AppUpgrade.test(URL(fileURLWithPath: args[2]), version: Updates.version)
             return

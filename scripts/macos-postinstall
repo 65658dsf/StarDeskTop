@@ -1,0 +1,9 @@
+#!/bin/sh
+# Only run inside the current user's installation. Offline setup must succeed.
+if [ "$(id -u)" != 0 ]; then
+    app="$HOME/Applications/StarDesk/StarDesk.app/Contents/MacOS/StarDesk"
+    if [ -x "$app" ]; then
+        "$app" --install-wallpapers || echo "StarDesk: default media is optional. Retry in Settings."
+    fi
+fi
+exit 0

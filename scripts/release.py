@@ -13,7 +13,7 @@ import zipfile
 
 ROOT = Path(__file__).resolve().parent.parent
 DIST = ROOT / "dist"
-MEDIA = (ROOT / "scripts/media.txt").read_text().splitlines()
+MEDIA = json.loads((ROOT / "scripts/media.json").read_text())
 
 
 def check(condition, message):
@@ -30,11 +30,6 @@ def verify_zip(path, mac):
     with zipfile.ZipFile(path) as archive:
         names = [f.filename for f in archive.infolist() if not f.is_dir()]
         required = {"usage.md", "ThirdPartyNotices.txt", "Lucide-LICENSE.txt"}
-        for media in MEDIA:
-            member = "Wallpapers/Default/" + media
-            required.add(member)
-            with archive.open(member) as file:
-                check(hashlib.file_digest(file, "sha256").hexdigest() == sha(ROOT / "ui" / media), member)
         if mac:
             required.update({"StarDesk.app/Contents/" + f for f in [
                 "MacOS/StarDesk", "Info.plist", "Resources/StarDesk.icns", "_CodeSignature/CodeResources"]})
@@ -68,6 +63,9 @@ def sign_packages(version, packages):
 def main():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     check(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "Invalid release")
+    for asset in MEDIA["files"]:
+        media = ROOT / "ui" / asset["path"]
+        check(media.stat().st_size == asset["size"] and sha(media) == asset["sha256"], f"Media mismatch: {media}")
     packages = {}
     sums = []
     for key, suffix in [
@@ -80,7 +78,7 @@ def main():
     ]:
         path = DIST / f"StarDesk-{version}-{suffix}"
         size = path.stat().st_size
-        check(40 * 1024**2 < size < 512 * 1024**2, f"Unexpected size for {path}")
+        check(256 * 1024 < size < 15 * 1024**2, f"Unexpected size for {path}")
         if path.suffix == ".zip":
             verify_zip(path, key.startswith("macos"))
         else:

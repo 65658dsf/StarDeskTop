@@ -105,6 +105,7 @@ struct Desk {
     starting: Option<wallpaper::Startup>,
     shell_menu: Option<shell_menu::Pending>,
     importing: Option<mpsc::Receiver<imports::Batch>>,
+    fetching_defaults: Option<mpsc::Receiver<Option<Result<usize>>>>,
     walls: Vec<Wall>,
     entries: Vec<apps::Entry>,
     main: Screen,
@@ -188,6 +189,7 @@ impl Desk {
             starting: None,
             shell_menu: None,
             importing: None,
+            fetching_defaults: None,
             walls,
             entries: vec![],
             gpu,
@@ -245,7 +247,52 @@ impl Desk {
         if let Err(e) = d.widget_sync() {
             d.toast(&e.to_string(), true);
         }
+        if !cfg!(any(test, debug_assertions)) && update::media::first_use(&d.defaults) {
+            d.fetch_defaults();
+        }
         Ok(d)
+    }
+    fn fetch_defaults(&mut self) {
+        if self.fetching_defaults.is_some() {
+            return;
+        }
+        let root = self.defaults.clone();
+        let source = self.cfg.update_source;
+        let hwnd = self.main.hwnd.0 as usize;
+        let (tx, rx) = mpsc::channel();
+        self.fetching_defaults = Some(rx);
+        self.toast("正在下载默认壁纸，可继续导入自己的壁纸", false);
+        std::thread::spawn(move || {
+            let result = update::media::download(&root, source, || {
+                if tx.send(None).is_ok() {
+                    wake(hwnd);
+                }
+            });
+            if tx.send(Some(result)).is_ok() {
+                wake(hwnd);
+            }
+        });
+    }
+    fn collect_defaults(&mut self) {
+        let Some(receiver) = &self.fetching_defaults else {
+            return;
+        };
+        let result = match receiver.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("下载中断"))),
+        };
+        self.walls = self.engine.catalogue(&self.defaults, &self.cfg.imports);
+        self.thumbs.requested.clear();
+        let _ = self.sync_preview();
+        if let Some(result) = result {
+            self.fetching_defaults = None;
+            match result {
+                Ok(0) => self.toast("默认壁纸已齐全", false),
+                Ok(_) => self.toast("默认壁纸下载完成", false),
+                Err(_) => self.toast("默认壁纸未下载完成，可在设置中补齐", true),
+            }
+        }
     }
     fn toast(&mut self, text: &str, _error: bool) {
         self.panel.toast = Some((text.into(), Instant::now()));
@@ -339,6 +386,7 @@ impl Desk {
         });
     }
     fn collect(&mut self) {
+        self.collect_defaults();
         if !cfg!(test) && self.cfg.auto_update_check && self.updates.due() {
             self.updates.start(
                 self.main.hwnd.0 as usize,
@@ -1252,6 +1300,7 @@ impl Desk {
                     .find(|e| e.id == id)
                     .context("应用已移走")?,
             )?,
+            "fetchDefaults" => self.fetch_defaults(),
             "refresh" => {
                 self.reload()?;
                 self.toast("已刷新壁纸和扩展状态", false);
@@ -2116,6 +2165,7 @@ impl Desk {
             accent: self.accent.color,
             autostart: &self.autostart,
             updates: &self.updates,
+            fetching_defaults: self.fetching_defaults.is_some(),
             scene_preview: bg.scene_preview,
             cfg: &self.cfg,
             walls: &self.walls,
@@ -2359,6 +2409,7 @@ impl Desk {
         self.render()?;
         // Finish edits, imports and drag operations before a normal shutdown.
         if self.updates.ready_to_exit()
+            && self.fetching_defaults.is_none()
             && self.importing.is_none()
             && self.starting.is_none()
             && self.editor.is_none()
@@ -2479,6 +2530,12 @@ fn main() {
         std::process::exit(autostart::configure(&params));
     }
     let mode = first.as_ref().and_then(|s| s.to_str());
+    if mode == Some("--install-wallpapers") {
+        if update::media::installer().is_err() {
+            std::process::exit(1);
+        }
+        return;
+    }
     if mode == Some(update::install::APPLY) {
         update::install::run_helper();
         return;

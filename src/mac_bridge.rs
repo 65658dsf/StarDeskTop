@@ -79,3 +79,8 @@ unsafe extern "C" fn sd_verify_update(
         &CStr::from_ptr(signature).to_string_lossy(),
     ))
 }
+
+#[no_mangle]
+extern "C" fn sd_default_media() -> *mut c_char {
+    string(crate::MEDIA)
+}

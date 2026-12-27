@@ -32,6 +32,8 @@ final class Desk: ObservableObject {
     }
     @Published var paused = false
     @Published var busy = false
+    @Published var fetchingDefaults = false
+    @Published var downloadNotice = ""
     @Published var alert = ""
     @Published var login = SMAppService.mainApp.status == .enabled
     @Published var groups: [String:[URL]] = [:]
@@ -58,9 +60,25 @@ final class Desk: ObservableObject {
         let keys = prefs.stringArray(forKey: "cards") ?? []
         if keys.contains(where: { $0.hasPrefix("group:") }) { scan() }
         for key in keys { toggle(key) }
-        updates.canRestart = { [weak self] in self?.busy == false && NSApp.modalWindow == nil }
+        if MediaCatalog.firstUse(Library.writable) { fetchDefaults() }
+        updates.canRestart = { [weak self] in self?.busy == false && self?.fetchingDefaults == false && NSApp.modalWindow == nil }
         if (prefs.object(forKey: "automaticUpdates") as? Bool) ?? true { updates.check() }
     }
+    func fetchDefaults() {
+        guard !fetchingDefaults else { return }
+        fetchingDefaults = true
+        downloadNotice = "正在下载默认壁纸…"
+        Task {
+            defer { fetchingDefaults = false }
+            do {
+                let added = try await updates.fetchDefaults(in: Library.writable) { self.walls = Library.read() }
+                downloadNotice = added == 0 ? "默认壁纸已齐全" : "默认壁纸下载完成"
+            } catch {
+                downloadNotice = "默认壁纸未下载完成，可在设置中补齐"
+            }
+        }
+    }
+
     func reload() {
         Library.cache.removeAllObjects()
         walls = Library.read()

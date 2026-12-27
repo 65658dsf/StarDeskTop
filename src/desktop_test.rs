@@ -369,6 +369,7 @@ fn compositor_roundtrip(d: &mut Desk) -> Result<()> {
         accent: None,
         autostart: &d.autostart,
         updates: &d.updates,
+        fetching_defaults: false,
         scene_preview: None,
         cfg: &d.cfg,
         walls: &d.walls,

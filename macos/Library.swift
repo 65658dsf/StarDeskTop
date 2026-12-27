@@ -17,6 +17,29 @@ struct Wall: Codable, Identifiable {
     var dynamic: Bool { video || url.pathExtension.lowercased() == "gif" }
 }
 
+struct MediaCatalog: Decodable {
+    struct Asset: Decodable {
+        let path, sha256: String
+        let size: Int
+    }
+    let files: [Asset]
+    let folder, revision: String
+
+    static func read() throws -> MediaCatalog {
+        guard let raw = owned(sd_default_media()) else { throw CocoaError(.fileReadCorruptFile) }
+        return try JSONDecoder().decode(MediaCatalog.self, from: Data(raw.utf8))
+    }
+
+    static func firstUse(_ folder: URL) -> Bool {
+        let marker = folder.appendingPathComponent(".defaults-initialized")
+        do {
+            try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+            try Data().write(to: marker, options: .withoutOverwriting)
+            return !FileManager.default.fileExists(atPath: folder.appendingPathComponent("Default").path)
+        } catch { return false }
+    }
+}
+
 enum Library {
     static let fm = FileManager.default
     static let videos = ["mp4","mov","m4v"]
@@ -51,7 +74,9 @@ enum Library {
             }
         }
         items.sort { $0.title.localizedStandardCompare($1.title) == .orderedAscending }
-        return items + defaults(root)
+        let primary = defaults(root)
+        let fallback = writable != root ? defaults(writable).filter { item in !primary.contains { $0.id == item.id } } : []
+        return items + primary + fallback
     }
 
     struct Record: Codable { let title, ext: String }
@@ -124,7 +149,13 @@ enum Library {
     }
 
     static func selfTest() async throws {
+        let catalog = try MediaCatalog.read()
+        precondition(catalog.files.count == 7)
         let walls = defaults(adjacent)
+        if walls.isEmpty && !fm.fileExists(atPath: adjacent.appendingPathComponent("Default").path) {
+            print("Checked lightweight package and media inventory")
+            return
+        }
         precondition(walls.count == 6 && walls.filter(\.video).count == 1)
         for wall in walls {
             let bitmap = await image(wall, maxPixels: 320)
