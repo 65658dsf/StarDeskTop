@@ -126,6 +126,7 @@ pub struct Config {
     // actual switch, so copying a profile can never enable a logon task.
     pub startup_level: StartupLevel,
     pub auto_update_check: bool,
+    pub auto_install_updates: bool,
     pub update_source: UpdateSource,
     pub glass: bool,
     pub follow: bool,
@@ -158,6 +159,7 @@ impl Default for Config {
             tray: true,
             startup_level: StartupLevel::default(),
             auto_update_check: true,
+            auto_install_updates: true,
             update_source: UpdateSource::Auto,
             glass: true,
             follow: true,
@@ -213,8 +215,11 @@ impl Config {
         if !p.exists() {
             return Ok(Self::default());
         }
-        serde_json::from_slice(&fs::read(&p)?)
-            .with_context(|| format!("无法读取 {}，请检查配置内容", p.display()))
+        let mut cfg: Self = serde_json::from_slice(&fs::read(&p)?)
+            .with_context(|| format!("无法读取 {}，请检查配置内容", p.display()))?;
+        // Migrate older preferences without re-enabling updates for users who opted out.
+        cfg.auto_install_updates &= cfg.auto_update_check;
+        Ok(cfg)
     }
     pub fn save(&self, data: &Path) -> Result<()> {
         let tmp = data.join("settings.next");

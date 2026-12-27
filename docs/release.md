@@ -13,10 +13,14 @@ git push origin "v$version"
 
 [Release 工作流](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)在推送正式版标签时并行构建 Windows x64 和 macOS。要先试跑，选择 **Run workflow** 并勾选 **Build and verify all packages without publishing**。试跑会生成 Actions 构件，不会写入 Release 或 OpenList。勾选 **Only test macOS on an Intel host** 可以单独验证 Intel 环境，也不会发布。
 
-- **Windows** 运行 Rust 检查和测试，生成便携 ZIP 与安装 EXE。在隔离的构建机上静默安装、比对文件、模拟用户删除默认素材后升级，最后检查卸载会保留个人文件。
-- **macOS** 正式发布使用 Intel 构建机，完整试跑使用 Apple 芯片构建机。两者都分别编译 arm64 和 x86_64，合并通用程序。构建三个 PKG 和一个通用 ZIP，检查架构、应用本地签名和安装内容，运行程序自检，安装通用 PKG 并验证五个页面和桌面播放器的启动与退出。发布包未使用 Developer ID 签名或公证。
-- **发布** 使用 Python 3.11 或更高版本运行 `scripts/release.py`，逐份检查 ZIP 内容和媒体文件，生成 `SHA256SUMS.txt` 与 `latest.json`。清单顶层保留 Windows 便携版字段，`packages` 包含全部六个包。发布说明来自 `docs/releases/版本号.md`。
+- **Windows** 运行 Rust 检查和测试，生成便携 ZIP 与安装 EXE。在隔离的构建机上静默安装、比对文件、验证自定义安装路径记忆，模拟用户删除默认素材后升级，最后检查卸载会保留个人文件。
+- **macOS** 正式发布使用 Intel 构建机，完整试跑使用 Apple 芯片构建机。两者都分别编译 arm64 和 x86_64，合并通用程序。构建三个 PKG 和一个通用 ZIP，检查架构、应用本地签名和安装内容，验证原位替换与回退，运行程序自检，安装通用 PKG 并验证五个页面和桌面播放器的启动与退出。发布包未使用 Developer ID 签名或公证。
+- **发布** 使用 Python 3.11 或更高版本运行 `scripts/release.py --sign`，逐份检查 ZIP 内容和媒体文件，生成 `SHA256SUMS.txt` 与 `latest.json`。清单顶层保留 Windows 便携版字段，`packages` 包含全部六个包。发布说明来自 `docs/releases/版本号.md`。
 - **素材清单** 存放在 `scripts/media.txt`，对应 `ui/` 目录中的文件。增删默认壁纸时请同步修改 `src/lib.rs` 和 Mac 自检数量。两个平台均从空目录打包，勿把本地 `dist` 整个目录上传。
+
+## 更新签名
+
+发布工作流在 Ubuntu 上使用 OpenSSL 3 和 Actions 密钥 `STARDESK_UPDATE_SIGNING_KEY`（Base64 编码的 Ed25519 PKCS#8 DER）。客户端内置 `src/update-key.txt` 中的公钥。工作流核对公钥后，对每个包的版本、文件名、字节数和 SHA-256 一起签名。密钥缺失或不匹配会中止发布。不要随意删除或覆盖密钥，换钥前需要用旧密钥发布能识别新公钥的过渡版本。
 
 ## 配置 OpenList 镜像
 
@@ -28,6 +32,6 @@ git push origin "v$version"
 
 ## 补传或手动维护
 
-没有配置密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**，保持两项测试选项均未勾选。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。
+没有配置 OpenList 密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**，保持两项测试选项均未勾选。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。
 
 手动维护时，将发布页的两份 ZIP、一个安装 EXE 和三份 PKG 原样上传到上述目录，再上传 `SHA256SUMS.txt`，最后覆盖 `latest.json`。请保留所有包的原始文件名和内容。使用 StarDesk 的「设置 → 软件更新 → 中国大陆 → 检查更新」验证镜像。

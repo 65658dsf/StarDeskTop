@@ -1,6 +1,6 @@
 [package]
 name = "stardesk"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2021"
 authors = ["NingMeng123"]
 description = "Windows 与 macOS 动态壁纸、桌面组件与图标分组"
@@ -22,8 +22,11 @@ anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 
-[target.'cfg(windows)'.dependencies]
 base64 = "0.22"
+ed25519-dalek = { version = "2.2", default-features = false }
+
+[target.'cfg(windows)'.dependencies]
+zip = { version = "9.10.1", default-features = false, features = ["deflate-flate2"] }
 png = "0.18"
 windows-numerics = "0.3"
 windows-core = "0.62"

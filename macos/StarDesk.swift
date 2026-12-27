@@ -69,7 +69,13 @@ final class Manager: NSObject, NSApplicationDelegate {
 @main
 enum StarDesk {
     @MainActor static func main() async throws {
+        let prefs = UserDefaults.standard
+        prefs.register(defaults: ["autoInstallUpdates": (prefs.object(forKey: "automaticUpdates") as? Bool) ?? true])
         let args = CommandLine.arguments
+        if args.count == 3 && args[1] == "--test-upgrade" {
+            try AppUpgrade.test(URL(fileURLWithPath: args[2]), version: Updates.version)
+            return
+        }
         if args.contains("--self-test") {
             try await Library.selfTest()
             return

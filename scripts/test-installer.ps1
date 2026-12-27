@@ -5,11 +5,13 @@ if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hoste
 }
 $setup = (Get-Item 'dist\StarDesk-*-windows-x64-setup.exe').FullName
 $testRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
-$destination = Join-Path $testRoot 'StarDesk'
+$destination = Join-Path $testRoot '自定义 StarDesk'
 $reference = Join-Path $testRoot 'portable'
 Expand-Archive -Path 'dist\StarDesk-*-windows-x64.zip' -DestinationPath $reference
-function Invoke-Setup {
-    $p = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS',('/DIR="' + $destination + '"'))
+function Invoke-Setup([switch]$Remember) {
+    $flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS')
+    if (!$Remember) { $flags += ('/DIR="' + $destination + '"') }
+    $p = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList $flags
     if ($p.ExitCode) { throw "Installer returned $($p.ExitCode)" }
 }
 Invoke-Setup
@@ -23,7 +25,10 @@ $example = Join-Path $destination 'Wallpapers\Default\images\wind.png'
 $personal = Join-Path $destination 'Wallpapers\personal.txt'
 Remove-Item -LiteralPath $example
 Set-Content -LiteralPath $personal 'keep'
-Invoke-Setup
+$engine = Join-Path $destination 'StarDeskEngine.exe'
+Remove-Item -LiteralPath $engine
+Invoke-Setup -Remember
+if (!(Test-Path -LiteralPath $engine)) { throw 'Previous install directory was ignored.' }
 if ((Test-Path -LiteralPath $example) -or (Get-Content -LiteralPath $personal) -ne 'keep') {
     throw 'Upgrade did not preserve wallpaper changes.'
 }

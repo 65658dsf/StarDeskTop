@@ -7,6 +7,7 @@ mod mac_bridge;
 #[cfg(target_os = "macos")]
 #[allow(dead_code)]
 mod mpkg;
+pub mod signature;
 
 #[derive(serde::Serialize)]
 pub struct DefaultWall {

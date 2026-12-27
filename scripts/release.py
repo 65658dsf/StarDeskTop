@@ -1,5 +1,10 @@
 """Publish a single backward-compatible manifest after verifying all six packages."""
+import base64
 import hashlib
+import os
+import subprocess
+import sys
+import tempfile
 import json
 from pathlib import Path
 import re
@@ -40,6 +45,26 @@ def verify_zip(path, mac):
         check(archive.testzip() is None, "Invalid ZIP")
 
 
+def sign_packages(version, packages):
+    # Keep the signing key off build hosts and out of logs/command lines.
+    key = base64.b64decode(os.environ.pop("STARDESK_UPDATE_SIGNING_KEY"), validate=True)
+    pinned = base64.b64decode((ROOT / "src/update-key.txt").read_text().strip(), validate=True)
+    public = subprocess.check_output(
+        ["openssl", "pkey", "-inform", "DER", "-pubout", "-outform", "DER"], input=key)
+    check(public == bytes.fromhex("302a300506032b6570032100") + pinned, "Wrong Ed25519 release key")
+    with tempfile.TemporaryDirectory() as stage:
+        message = Path(stage) / "package"
+        for item in packages.values():
+            content = (f"StarDesk update v1\n{version}\n{item['filename']}\n"
+                       f"{item['size']}\n{item['sha256']}\n")
+            message.write_bytes(content.encode("ascii"))
+            signature = subprocess.check_output([
+                "openssl", "pkeyutl", "-sign", "-rawin", "-inkey", "/dev/stdin",
+                "-keyform", "DER", "-in", str(message)], input=key)
+            check(len(signature) == 64, "Invalid signature")
+            item["signature"] = base64.b64encode(signature).decode("ascii")
+
+
 def main():
     version = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["package"]["version"]
     check(re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), "Invalid release")
@@ -65,6 +90,8 @@ def main():
         digest = sha(path)
         packages[key] = {"filename": path.name, "size": size, "sha256": digest}
         sums.append(f"{digest}  {path.name}\n")
+    if "--sign" in sys.argv:
+        sign_packages(version, packages)
     # 1.0.0 reads just these top-level properties and always requests the Windows ZIP.
     manifest = {"version": version, **packages["windows_portable"], "packages": packages}
     (DIST / "latest.json").write_text(json.dumps(manifest, indent=2) + "\n", encoding="ascii", newline="\n")

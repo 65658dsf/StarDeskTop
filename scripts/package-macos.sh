@@ -63,6 +63,7 @@ for kind in arm64 x64 universal; do
         ditto -x -k "dist/$prefix.zip" "$work/unpacked"
         codesign --verify --strict "$work/unpacked/StarDesk.app"
         "$work/unpacked/StarDesk.app/Contents/MacOS/StarDesk" --self-test
+        "$work/unpacked/StarDesk.app/Contents/MacOS/StarDesk" --test-upgrade "$PWD/dist/$prefix.zip"
     fi
     # Make the app a non-relocatable component so an upgrade cannot overwrite
     # a portable copy with the same bundle identifier somewhere else.

@@ -1648,7 +1648,11 @@ fn update_ui_roundtrip() -> Result<()> {
     snapshot(&mut d, "updates.png")?;
     let initial = d.cfg.auto_update_check;
     click(&mut d, "update", "autoCheck")?;
-    ensure!(d.cfg.auto_update_check != initial);
+    ensure!(d.cfg.auto_update_check != initial && !d.cfg.auto_install_updates);
+    click(&mut d, "update", "autoInstall")?;
+    ensure!(d.cfg.auto_install_updates && d.cfg.auto_update_check);
+    click(&mut d, "update", "autoCheck")?;
+    ensure!(!d.cfg.auto_install_updates && !d.cfg.auto_update_check);
     for (id, source) in [
         ("mainland", UpdateSource::Mainland),
         ("github", UpdateSource::GitHub),

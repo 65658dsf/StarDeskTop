@@ -6,6 +6,7 @@ final class Updates: ObservableObject {
     private struct Package: Decodable {
         let filename, sha256: String
         let size: Int
+        let signature: String?
     }
     private struct Release: Decodable {
         let version: String
@@ -20,6 +21,7 @@ final class Updates: ObservableObject {
     @Published var message = "当前版本 " + Updates.version
     @Published var available = false
     @Published var busy = false
+    var canRestart: () -> Bool = { true }
     private var release: Release?
     private var routes = [Bool]()
     private let github = "https://github.com/65658dsf/StarDeskTop/releases/"
@@ -63,7 +65,12 @@ final class Updates: ObservableObject {
         available = false
         message = "正在检查更新…"
         Task {
-            defer { busy = false }
+            defer {
+                busy = false
+                if available && UserDefaults.standard.bool(forKey: "autoInstallUpdates") {
+                    download(installer: false, install: true, automatic: true)
+                }
+            }
             routes = await sources()
             for mainland in routes {
                 do {
@@ -82,7 +89,7 @@ final class Updates: ObservableObject {
             message = "暂时无法检查更新，请稍后重试。"
         }
     }
-    func download(installer: Bool) {
+    func download(installer: Bool, install: Bool = false, automatic: Bool = false) {
         guard let release, available, !busy else { return }
         #if arch(arm64)
         let arch = "arm64"
@@ -97,9 +104,21 @@ final class Updates: ObservableObject {
             message = "没有匹配的更新包。"
             return
         }
-        let save = NSSavePanel()
-        save.nameFieldStringValue = pkg.filename
-        guard save.runModal() == .OK, let destination = save.url else { return }
+        guard let signature = pkg.signature,
+              sd_verify_update(release.version, pkg.filename, UInt64(pkg.size), pkg.sha256, signature) == 1 else {
+            message = "发布签名无效，请重新检查更新。"
+            return
+        }
+        let destination: URL?
+        if install {
+            guard !installer else { return }
+            destination = nil
+        } else {
+            let save = NSSavePanel()
+            save.nameFieldStringValue = pkg.filename
+            guard save.runModal() == .OK, let url = save.url else { return }
+            destination = url
+        }
         busy = true
         message = "正在下载并校验…"
         Task {
@@ -116,21 +135,68 @@ final class Updates: ObservableObject {
                         defer { try? handle.close() }
                         var digest = SHA256(), size = 0
                         while let part = try handle.read(upToCount: 1024 * 1024), !part.isEmpty {
-                            digest.update(data: part)
                             size += part.count
+                            guard size <= pkg.size else { throw URLError(.dataLengthExceedsMaximum) }
+                            digest.update(data: part)
                         }
                         let hex = digest.finalize().map { String(format: "%02x",$0) }.joined()
                         guard size == pkg.size && hex == pkg.sha256 else { throw URLError(.badServerResponse) }
+                        guard let destination else { return }
                         if FileManager.default.fileExists(atPath: destination.path) {
                             _ = try FileManager.default.replaceItemAt(destination, withItemAt: file)
                         } else { try FileManager.default.moveItem(at: file, to: destination) }
                     }.value
-                    message = "已下载，SHA-256 校验通过。"
-                    NSWorkspace.shared.activateFileViewerSelecting([destination])
+                    if let destination {
+                        message = "已下载，签名与 SHA-256 校验通过。"
+                        NSWorkspace.shared.activateFileViewerSelecting([destination])
+                    } else {
+                        await apply(file, version: release.version, automatic: automatic)
+                    }
                     return
                 } catch { continue }
             }
             message = "下载或校验失败，请检查网络和保存位置。"
+        }
+    }
+
+    private func apply(_ zip: URL, version: String, automatic: Bool) async {
+        let current = Bundle.main.bundleURL
+        guard current.pathExtension == "app", !current.path.contains("/AppTranslocation/"),
+              FileManager.default.isWritableFile(atPath: current.deletingLastPathComponent().path) else {
+            message = "当前位置不可写，请将 StarDesk 移到可写目录后再试。"
+            return
+        }
+        do {
+            message = "正在准备安装 " + version
+            let next = try await Task.detached(priority: .utility) {
+                try AppUpgrade.prepare(zip, nextTo: current, version: version)
+            }.value
+            var cleanup = true
+            defer { if cleanup { try? FileManager.default.removeItem(at: next.deletingLastPathComponent()) } }
+            while !canRestart() {
+                message = "等待导入或对话框操作完成后重启…"
+                try await Task.sleep(nanoseconds: 500_000_000)
+                if automatic && !UserDefaults.standard.bool(forKey: "autoInstallUpdates") { break }
+            }
+            if automatic && !UserDefaults.standard.bool(forKey: "autoInstallUpdates") {
+                message = "已取消自动安装。"
+                return
+            }
+            try AppUpgrade.swap(current, next)
+            cleanup = false
+            do {
+                let options = NSWorkspace.OpenConfiguration()
+                options.createsNewApplicationInstance = true
+                _ = try await NSWorkspace.shared.openApplication(at: current, configuration: options)
+            } catch {
+                try AppUpgrade.swap(current, next)
+                cleanup = true
+                throw error
+            }
+            try? FileManager.default.removeItem(at: next.deletingLastPathComponent())
+            NSApp.terminate(nil)
+        } catch {
+            message = "自动安装失败，请检查目录权限和磁盘空间，或手动下载。"
         }
     }
 }

@@ -1,5 +1,6 @@
 //! Stable releases. Only the two configured origins can supply
 //! updates. A manifest never chooses a URL, local path or executable.
+pub mod install;
 mod net;
 use crate::config::UpdateSource;
 use anyhow::{bail, ensure, Context, Result};
@@ -34,21 +35,38 @@ fn version(value: &str) -> Result<[u16; 3]> {
     Ok(parts)
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Release {
     pub version: String,
     filename: String,
     pub size: u64,
     sha256: String,
+    #[serde(default)]
+    signature: String,
 }
 
 impl Release {
     fn parse(body: &str) -> Result<Self> {
-        let installed = std::env::current_exe().is_ok_and(|path| {
-            path.with_file_name("unins000.dat").is_file()
-                && path.with_file_name("unins000.exe").is_file()
-        });
-        Self::parse_for(body, installed)
+        Self::parse_for(body, current_installation().1)
+    }
+    fn authorize(&self, installed: bool) -> Result<()> {
+        ensure!(self.newer(), "只允许安装更新的正式版");
+        let suffix = if installed { "-setup.exe" } else { ".zip" };
+        ensure!(
+            self.filename == format!("StarDesk-{}-windows-x64{suffix}", self.version),
+            "更新包与安装方式不匹配"
+        );
+        ensure!(
+            stardesk_core::signature::verify(
+                &self.version,
+                &self.filename,
+                self.size,
+                &self.sha256,
+                &self.signature
+            ),
+            "更新签名无效，请重新检查更新"
+        );
+        Ok(())
     }
     pub fn installer(&self) -> bool {
         self.filename.ends_with("-setup.exe")
@@ -72,6 +90,8 @@ impl Release {
                     filename: String,
                     size: u64,
                     sha256: String,
+                    #[serde(default)]
+                    signature: String,
                 }
                 let installer: InstallPackage = serde_json::from_value(package.clone())?;
                 ensure!(
@@ -82,6 +102,7 @@ impl Release {
                 release.filename = installer.filename;
                 release.size = installer.size;
                 release.sha256 = installer.sha256;
+                release.signature = installer.signature;
             }
         }
         ensure!(
@@ -222,6 +243,22 @@ fn save_package(
     Ok(path)
 }
 
+fn current_installation() -> (PathBuf, bool) {
+    let root = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+        .unwrap_or_default();
+    let installed = install::installed(&root);
+    (root, installed)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Intent {
+    CheckOnly,
+    Install,
+    Automatic,
+}
+
 pub enum State {
     Idle,
     Checking,
@@ -230,6 +267,7 @@ pub enum State {
     Downloading(u64),
     Cancelling,
     Ready(PathBuf),
+    Preparing,
     Error(String),
 }
 
@@ -241,6 +279,7 @@ enum Event {
 enum Outcome {
     Checked(Release),
     Saved(PathBuf),
+    Prepared(install::Pending),
 }
 
 struct Job {
@@ -260,6 +299,9 @@ pub struct Controller {
     pub release: Option<Release>,
     next: Instant,
     job: Option<Job>,
+    pub location: (PathBuf, bool),
+    intent: Intent,
+    pending: Option<install::Pending>,
 }
 
 impl Default for Controller {
@@ -270,6 +312,9 @@ impl Default for Controller {
             fallback: false,
             release: None,
             job: None,
+            location: current_installation(),
+            intent: Intent::CheckOnly,
+            pending: None,
             next: Instant::now() + Duration::from_secs(12),
         }
     }
@@ -277,7 +322,7 @@ impl Default for Controller {
 
 impl Controller {
     pub fn busy(&self) -> bool {
-        self.job.is_some()
+        self.job.is_some() || self.pending.is_some()
     }
     pub fn available(&self) -> bool {
         self.release.as_ref().is_some_and(Release::newer)
@@ -286,15 +331,26 @@ impl Controller {
         !self.busy() && self.next <= Instant::now() && !matches!(self.state, State::Ready(_))
     }
     pub fn cancel(&mut self) {
+        self.intent = Intent::CheckOnly;
+        if self.pending.take().is_some() {
+            self.state = State::Available;
+        }
         if let Some(job) = &self.job {
             job.cancel.store(true, Ordering::Relaxed);
             self.state = State::Cancelling;
         }
     }
-    pub fn start(&mut self, hwnd: usize, source: UpdateSource, destination: Option<PathBuf>) {
+    pub fn start(
+        &mut self,
+        hwnd: usize,
+        source: UpdateSource,
+        destination: Option<PathBuf>,
+        intent: Intent,
+    ) {
         if self.busy() {
             return;
         }
+        self.intent = intent;
         let download =
             destination.and_then(|dir| Some((dir, self.release.clone().filter(Release::newer)?)));
         if download.is_some() {
@@ -342,6 +398,9 @@ impl Controller {
                     } else {
                         let release = Release::parse(&net::text(response)?)
                             .context("更新信息无效，请稍后重试")?;
+                        if release.newer() {
+                            release.authorize(current_installation().1)?;
+                        }
                         Ok(Outcome::Checked(release))
                     }
                 })();
@@ -352,6 +411,67 @@ impl Controller {
             send(Event::Finished(result));
         });
     }
+    pub fn install_ready(&mut self) {
+        if matches!(self.state, State::Ready(_)) {
+            self.intent = Intent::Install;
+        }
+    }
+
+    pub fn auto_changed(&mut self, enabled: bool) {
+        if !enabled && self.intent == Intent::Automatic {
+            self.cancel();
+        } else if enabled
+            && !self.busy()
+            && matches!(self.state, State::Available | State::Ready(_))
+        {
+            self.intent = Intent::Automatic;
+        }
+    }
+
+    pub fn installing(&self) -> bool {
+        self.intent != Intent::CheckOnly
+    }
+
+    pub fn advance(&mut self, hwnd: usize, source: UpdateSource, dir: &Path) {
+        if !self.installing() || self.busy() {
+            return;
+        }
+        if matches!(self.state, State::Available) {
+            self.start(hwnd, source, Some(dir.join("Updates")), self.intent);
+        } else if matches!(self.state, State::Ready(_)) {
+            let Some(release) = self.release.clone() else {
+                return;
+            };
+            self.state = State::Preparing;
+            let (sender, events) = mpsc::channel();
+            self.job = Some(Job {
+                events,
+                cancel: Arc::new(AtomicBool::new(false)),
+            });
+            std::thread::spawn(move || {
+                let result = install::Pending::prepare(&release).map(Outcome::Prepared);
+                if sender.send(Event::Finished(result)).is_ok() {
+                    crate::wake(hwnd);
+                }
+            });
+        }
+    }
+
+    pub fn ready_to_exit(&self) -> bool {
+        self.pending.is_some()
+    }
+
+    pub fn commit(&mut self, hidden: bool) -> bool {
+        if let Some(job) = self.pending.take() {
+            self.intent = Intent::CheckOnly;
+            match job.commit(hidden) {
+                Ok(()) => return true,
+                Err(e) => self.state = State::Error(e.to_string()),
+            }
+        }
+        false
+    }
+
     pub fn collect(&mut self) -> bool {
         let mut changed = false;
         while let Some(job) = &self.job {
@@ -385,6 +505,10 @@ impl Controller {
                                 State::Idle
                             }
                         }
+                        Ok(Outcome::Prepared(pending)) => {
+                            self.pending = Some(pending);
+                            State::Preparing
+                        }
                         Ok(Outcome::Checked(release)) => {
                             self.release = Some(release);
                             if self.available() {
@@ -395,6 +519,9 @@ impl Controller {
                         }
                         Err(e) => State::Error(e.to_string()),
                     };
+                    if matches!(self.state, State::Latest | State::Error(_) | State::Idle) {
+                        self.intent = Intent::CheckOnly;
+                    }
                     self.job = None;
                 }
             }
@@ -417,6 +544,50 @@ mod tests {
     }
 
     #[test]
+    fn automatic_updates_preserve_opt_out() -> Result<()> {
+        use crate::config::Config;
+        let root = crate::config::data_dir()?.join("update-preferences");
+        fs::create_dir_all(&root)?;
+        let path = root.join("settings.json");
+        for (json, check, install) in [
+            (r#"{}"#, true, true),
+            (r#"{"auto_update_check":true}"#, true, true),
+            (r#"{"auto_update_check":false}"#, false, false),
+            (r#"{"auto_install_updates":false}"#, true, false),
+        ] {
+            fs::write(&path, json)?;
+            let cfg = Config::read(&root)?;
+            assert_eq!(
+                (cfg.auto_update_check, cfg.auto_install_updates),
+                (check, install)
+            );
+            cfg.save(&root)?;
+            assert_eq!(Config::read(&root)?.auto_install_updates, install);
+        }
+        fs::remove_file(path)?;
+        fs::remove_dir(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn automatic_install_can_be_cancelled_without_cancelling_a_manual_install() {
+        let mut c = Controller {
+            state: State::Ready("package".into()),
+            ..Default::default()
+        };
+        assert!(!c.installing());
+        c.auto_changed(true);
+        assert!(c.installing());
+        c.auto_changed(false);
+        assert!(!c.installing());
+        c.install_ready();
+        c.auto_changed(false);
+        assert!(c.installing());
+        c.cancel();
+        assert!(!c.installing());
+    }
+
+    #[test]
     fn stable_release_only() -> Result<()> {
         assert!(version("1.10.0")? > version("1.9.99")?);
         assert_eq!(
@@ -436,6 +607,7 @@ mod tests {
             assert!(version(bad).is_err());
         }
         let mut release = Release::parse(&manifest().to_string())?;
+        assert!(release.authorize(false).is_err());
         release.version = VERSION.into();
         assert!(!release.newer());
         for (field, value) in [
@@ -518,6 +690,13 @@ mod tests {
             Route::GitHub
         };
         let release = Release::parse(&net::text(route.open(None)?)?)?;
+        ensure!(stardesk_core::signature::verify(
+            &release.version,
+            &release.filename,
+            release.size,
+            &release.sha256,
+            &release.signature
+        ));
         let dir = crate::config::data_dir()?.join("Updates");
         let package = save_package(route.open(Some(&release))?, &dir, &release, |_| Ok(()))?;
         println!(

@@ -230,6 +230,7 @@ struct SettingsView: View {
     @ObservedObject var desk: Desk
     @ObservedObject var updates: Updates
     @AppStorage("automaticUpdates") var automatic = true
+    @AppStorage("autoInstallUpdates") var autoInstall = true
     @AppStorage("downloadSource") var source = "自动"
     var body: some View {
         ScrollView {
@@ -253,6 +254,15 @@ struct SettingsView: View {
                 Divider()
                 Text("软件更新").font(.title2.bold())
                 Toggle("启动时自动检查更新", isOn: $automatic)
+                    .onChange(of: automatic) { if !$0 { autoInstall = false } }
+                Toggle("自动下载、安装更新并重启 StarDesk", isOn: $autoInstall)
+                    .onChange(of: autoInstall) { enabled in
+                        if enabled {
+                            automatic = true
+                            if updates.available { updates.download(installer: false, install: true, automatic: true) }
+                        }
+                    }
+                Text("更新位置  " + Bundle.main.bundlePath).textSelection(.enabled).foregroundStyle(.secondary)
                 Picker("下载线路", selection: $source) {
                     ForEach(["自动","中国大陆","GitHub"], id: \.self) { Text($0) }
                 }.frame(width: 240)
@@ -260,6 +270,7 @@ struct SettingsView: View {
                 HStack {
                     Button("检查更新", action: updates.check)
                     if updates.available {
+                        Button("下载并安装") { updates.download(installer: false, install: true) }
                         Button("下载安装包") { updates.download(installer: true) }
                         Button("下载通用便携版") { updates.download(installer: false) }
                     }

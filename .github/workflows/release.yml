@@ -115,7 +115,10 @@ jobs:
           pattern: stardesk-*
           merge-multiple: true
           path: dist
-      - run: python3 scripts/release.py
+      - name: Verify packages and sign stable update metadata
+        env:
+          STARDESK_UPDATE_SIGNING_KEY: ${{ secrets.STARDESK_UPDATE_SIGNING_KEY }}
+        run: python3 scripts/release.py --sign
       - name: Publish stable release
         if: github.event_name == 'push'
         env:

@@ -340,22 +340,37 @@ impl Desk {
     }
     fn collect(&mut self) {
         if !cfg!(test) && self.cfg.auto_update_check && self.updates.due() {
-            self.updates
-                .start(self.main.hwnd.0 as usize, self.cfg.update_source, None);
+            self.updates.start(
+                self.main.hwnd.0 as usize,
+                self.cfg.update_source,
+                None,
+                if self.cfg.auto_install_updates {
+                    update::Intent::Automatic
+                } else {
+                    update::Intent::CheckOnly
+                },
+            );
         }
         if self.updates.collect() {
             self.dirty = true;
-            if self.panel.modal.is_none() && self.visible {
+            if !self.updates.installing() && self.panel.modal.is_none() && self.visible {
                 match self.updates.state {
                     update::State::Available => {
                         self.toast("发现新版本，可在「设置 → 软件更新」下载", false)
                     }
                     update::State::Ready(_) => {
-                        self.toast("更新包已校验，可在「软件更新」中打开位置", false)
+                        self.toast("更新包已校验，可在「软件更新」中安装", false)
                     }
                     _ => {}
                 }
             }
+        }
+        if self.updates.installing() {
+            self.updates.advance(
+                self.main.hwnd.0 as usize,
+                self.cfg.update_source,
+                &self.data,
+            );
         }
         if let Some(result) = self.autostart.collect() {
             self.dirty = true;
@@ -1018,12 +1033,21 @@ impl Desk {
                         self.panel.modal = Some(("updates", String::new()));
                         self.panel.toast = None;
                     }
-                    "autoCheck" => {
+                    "autoCheck" | "autoInstall" => {
                         let mut cfg = self.cfg.clone();
-                        cfg.auto_update_check = !cfg.auto_update_check;
+                        if id == "autoCheck" {
+                            cfg.auto_update_check = !cfg.auto_update_check;
+                            cfg.auto_install_updates &= cfg.auto_update_check;
+                        } else {
+                            cfg.auto_install_updates = !cfg.auto_install_updates;
+                            cfg.auto_update_check |= cfg.auto_install_updates;
+                        }
                         cfg.save(&self.data)?;
+                        self.updates.auto_changed(cfg.auto_install_updates);
                         self.cfg = cfg;
                     }
+                    "location" => shell_menu::reveal(&std::env::current_exe()?)?,
+                    "install" => self.updates.install_ready(),
                     "cancel" => self.updates.cancel(),
                     "reveal" => {
                         if let update::State::Ready(path) = &self.updates.state {
@@ -1032,10 +1056,15 @@ impl Desk {
                             }
                         }
                     }
-                    "check" | "download" => {
-                        let dest = (id == "download").then(|| self.data.join("Updates"));
+                    "check" | "download" | "downloadInstall" => {
+                        let dest = (id != "check").then(|| self.data.join("Updates"));
+                        let intent = match id {
+                            "downloadInstall" => update::Intent::Install,
+                            "check" if self.cfg.auto_install_updates => update::Intent::Automatic,
+                            _ => update::Intent::CheckOnly,
+                        };
                         self.updates
-                            .start(main.0 as usize, self.cfg.update_source, dest);
+                            .start(main.0 as usize, self.cfg.update_source, dest, intent);
                     }
                     "auto" | "mainland" | "github" if !self.updates.busy() => {
                         let mut cfg = self.cfg.clone();
@@ -2328,6 +2357,28 @@ impl Desk {
             }
         }
         self.render()?;
+        // Finish edits, imports and drag operations before a normal shutdown.
+        if self.updates.ready_to_exit()
+            && self.importing.is_none()
+            && self.starting.is_none()
+            && self.editor.is_none()
+            && self.group_editor.is_none()
+            && self.shell_menu.is_none()
+            && self.cursor.is_none()
+            && self.pressed.is_none()
+            && !self.autostart.busy()
+            && self.panel.drag.is_none()
+            && self.panel.icon_press.is_none()
+            && matches!(&self.panel.modal, None | Some(("updates", _)))
+        {
+            if let Err(e) = self.save() {
+                self.updates.cancel();
+                self.updates.state = update::State::Error(e.to_string());
+            } else if self.updates.commit(!self.visible) {
+                return Ok(false);
+            }
+            self.dirty = true;
+        }
         Ok(true)
     }
     fn present_startup(&mut self, logon: bool) -> Result<()> {
@@ -2399,7 +2450,7 @@ impl Drop for Runtime {
         }
     }
 }
-fn start(logon: bool) -> Result<()> {
+fn start(logon: bool, update_failed: bool) -> Result<()> {
     if native::existing(!logon) {
         return Ok(());
     }
@@ -2408,7 +2459,15 @@ fn start(logon: bool) -> Result<()> {
         native::wait_for_shell();
     }
     if !native::existing(!logon) {
-        Desk::new()?.run(logon)?;
+        let mut desk = Desk::new()?;
+        if update_failed {
+            desk.cfg.auto_install_updates = false;
+            let _ = desk.save();
+            desk.panel.modal = Some(("updates", String::new()));
+            desk.updates.state =
+                update::State::Error("安装未完成，已关闭自动安装。请检查文件夹权限后重试。".into());
+        }
+        desk.run(logon)?;
     }
     Ok(())
 }
@@ -2419,8 +2478,21 @@ fn main() {
         let params: Vec<_> = args.map(|a| a.to_string_lossy().into_owned()).collect();
         std::process::exit(autostart::configure(&params));
     }
-    let logon = first.as_deref() == Some(std::ffi::OsStr::new(autostart::LOGON));
-    if let Err(e) = start(logon) {
+    let mode = first.as_ref().and_then(|s| s.to_str());
+    if mode == Some(update::install::APPLY) {
+        update::install::run_helper();
+        return;
+    }
+    let failed = mode == Some(update::install::FAILED);
+    let logon = if failed || mode == Some(update::install::UPDATED) {
+        if let Some(name) = args.next().and_then(|s| s.into_string().ok()) {
+            update::install::cleanup(&name);
+        }
+        args.next().as_deref() == Some(std::ffi::OsStr::new(autostart::LOGON))
+    } else {
+        mode == Some(autostart::LOGON)
+    };
+    if let Err(e) = start(logon, failed) {
         eprintln!("{e:#}");
         unsafe {
             MessageBoxW(

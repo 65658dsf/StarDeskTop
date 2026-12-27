@@ -4,7 +4,7 @@ use crate::{config::UpdateSource, update::State};
 impl Painter<'_, '_> {
     pub(super) fn updates(&mut self, l: &Layout) {
         let updates = self.m.updates;
-        let (w, h) = (490., 368.);
+        let (w, h) = (540., 463.);
         let (x, y) = ((l.w - w) * 0.5, (l.h - h) * 0.5);
         let (left, right) = (x + 25., x + w - 25.);
         let bounds = [x, y, w, h];
@@ -62,23 +62,15 @@ impl Painter<'_, '_> {
                 "badge-check",
                 0x8bf2cc,
                 format!("已下载并校验 {latest}"),
-                if release.is_some_and(|r| r.installer()) {
-                    "从托盘退出 StarDesk，再运行安装包".into()
-                } else {
-                    "从托盘退出，替换两个程序并保留 Wallpapers".into()
-                },
+                "安装后将自动重启 StarDesk，保留壁纸和设置".into(),
             ),
-            State::Error(e) => (
-                "circle-alert",
-                0xffb5b3,
-                if updates.available() {
-                    "下载失败"
-                } else {
-                    "检查失败"
-                }
-                .into(),
-                e.clone(),
+            State::Preparing => (
+                "refresh-cw",
+                0x8bf2cc,
+                format!("正在准备安装 {latest}"),
+                "完成当前编辑和导入后，StarDesk 将自动重启".into(),
             ),
+            State::Error(e) => ("circle-alert", 0xffb5b3, "更新未完成".into(), e.clone()),
         };
         let card = [left, y + 64., w - 50., 92.];
         self.g.fill(card, 16., 0x9597ff, 0.14);
@@ -108,17 +100,51 @@ impl Painter<'_, '_> {
             "update",
             "autoCheck",
         );
-        self.g.fill([left, y + 227., w - 50., 1.], 0., WHITE, 0.12);
-        self.label([left, y + 245., 120., 30.], "下载线路", 14, 1);
+        self.label([left, y + 230., 208., 25.], "自动安装更新", 14, 1);
+        self.soft(
+            [left, y + 253., 390., 21.],
+            "自动下载并校验正式版，安装后重启 StarDesk",
+        );
+        self.toggle(
+            right - 42.,
+            y + 240.,
+            self.m.cfg.auto_install_updates,
+            "update",
+            "autoInstall",
+        );
+        self.g.fill([left, y + 287., w - 50., 1.], 0., WHITE, 0.12);
+        let (root, installed) = &updates.location;
+        self.label(
+            [left, y + 350., 112., 30.],
+            if *installed {
+                "安装版目录"
+            } else {
+                "便携版目录"
+            },
+            14,
+            1,
+        );
+        let location = [left + 116., y + 348., w - 166., 34.];
+        if contains(location, self.u.mouse) {
+            self.g.fill(location, 10., WHITE, 0.09);
+        }
+        self.soft(
+            [location[0] + 8., location[1], location[2] - 42., 34.],
+            &root.to_string_lossy(),
+        );
+        self.g.icon("folder", right - 24., y + 355., 19., 0xbdbaff);
+        self.hit(location, "update", "location");
+        self.g.fill([left, y + 391., w - 50., 1.], 0., WHITE, 0.12);
+        self.label([left, y + 305., 120., 30.], "下载线路", 14, 1);
         self.g
-            .fill([right - 253., y + 241., 253., 38.], 19., 0x10132a, 0.52);
+            .fill([right - 253., y + 301., 253., 38.], 19., 0x10132a, 0.52);
         let mut pos = right - 250.;
         for (id, text, choice, width) in [
             ("auto", "自动", UpdateSource::Auto, 66.),
             ("mainland", "中国大陆", UpdateSource::Mainland, 96.),
             ("github", "GitHub", UpdateSource::GitHub, 85.),
         ] {
-            let rect = [pos, y + 244., width, 32.];
+            let rect = [pos, y + 304., width, 32.];
             let selected = self.m.cfg.update_source == choice;
             if selected {
                 self.g.fill(rect, 16., 0x8378ec, 1.);
@@ -142,23 +168,30 @@ impl Painter<'_, '_> {
                 UpdateSource::GitHub => "GitHub",
             },
         };
-        self.soft([left, y + 308., 185., 36.], route);
-        let button = [right - 130., y + 307., 130., 37.];
+        self.soft([left, y + 405., 185., 36.], route);
+        let button = [right - 130., y + 404., 130., 37.];
         if updates.busy() {
             if !matches!(updates.state, State::Cancelling) {
                 self.pill(button, "update", "cancel", "取消", false);
             }
         } else if matches!(updates.state, State::Ready(_)) {
-            self.pill(button, "update", "reveal", "打开文件位置", true);
-        } else if updates.available() {
             self.pill(
-                [right - 244., y + 307., 104., 37.],
+                [right - 254., y + 404., 114., 37.],
                 "update",
-                "check",
-                "重新检查",
+                "reveal",
+                "打开文件位置",
                 false,
             );
-            self.pill(button, "update", "download", "下载更新", true);
+            self.pill(button, "update", "install", "立即安装", true);
+        } else if updates.available() {
+            self.pill(
+                [right - 244., y + 404., 104., 37.],
+                "update",
+                "download",
+                "仅下载",
+                false,
+            );
+            self.pill(button, "update", "downloadInstall", "下载并安装", true);
         } else {
             self.pill(button, "update", "check", "检查更新", true);
         }

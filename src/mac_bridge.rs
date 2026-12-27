@@ -62,3 +62,20 @@ unsafe extern "C" fn sd_extract(input: *const c_char, dir: *const c_char) -> *mu
     let dir = CStr::from_ptr(dir).to_string_lossy();
     extract(Path::new(input.as_ref()), Path::new(dir.as_ref())).map_or(std::ptr::null_mut(), string)
 }
+
+#[no_mangle]
+unsafe extern "C" fn sd_verify_update(
+    version: *const c_char,
+    filename: *const c_char,
+    size: u64,
+    digest: *const c_char,
+    signature: *const c_char,
+) -> i32 {
+    i32::from(crate::signature::verify(
+        &CStr::from_ptr(version).to_string_lossy(),
+        &CStr::from_ptr(filename).to_string_lossy(),
+        size,
+        &CStr::from_ptr(digest).to_string_lossy(),
+        &CStr::from_ptr(signature).to_string_lossy(),
+    ))
+}

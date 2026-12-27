@@ -58,6 +58,7 @@ final class Desk: ObservableObject {
         let keys = prefs.stringArray(forKey: "cards") ?? []
         if keys.contains(where: { $0.hasPrefix("group:") }) { scan() }
         for key in keys { toggle(key) }
+        updates.canRestart = { [weak self] in self?.busy == false && NSApp.modalWindow == nil }
         if (prefs.object(forKey: "automaticUpdates") as? Bool) ?? true { updates.check() }
     }
     func reload() {
