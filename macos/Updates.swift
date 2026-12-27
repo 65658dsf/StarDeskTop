@@ -11,9 +11,17 @@ final class Updates: ObservableObject {
     private struct Release: Decodable {
         let version: String
         let packages: [String:Package]
+        // Reject corrupt metadata before falling through to the next mirror.
+        var hasValidPackages: Bool {
+            let mac = packages.filter { $0.key.hasPrefix("macos_") }
+            return !mac.isEmpty && mac.values.allSatisfy { pkg in
+                guard (1...536870912).contains(pkg.size), let signature = pkg.signature else { return false }
+                return sd_verify_update(version, pkg.filename, UInt64(pkg.size), pkg.sha256, signature) == 1
+            }
+        }
     }
     private struct Listing: Decodable {
-        struct Entry: Decodable { let name: String; let sign: String? }
+        struct Entry: Decodable { let name: String; let is_dir: Bool; let sign: String? }
         let code: Int
         let data: Entry?
     }
@@ -24,15 +32,25 @@ final class Updates: ObservableObject {
     private(set) var restarting = false
     var canRestart: () -> Bool = { true }
     private var release: Release?
-    private var routes = [Bool]()
+    private enum Route: String {
+        case cnb = "CNB", githubMirror = "GitHub-Mirror", github = "GitHub"
+        var label: String {
+            switch self {
+            case .cnb: return "CNB"
+            case .githubMirror: return "GitHub 镜像"
+            case .github: return "GitHub 直连"
+            }
+        }
+    }
     private let github = "https://github.com/65658dsf/StarDeskTop/releases/"
     private let mirror = "https://oss.xzncraft.cn"
     private let folder = "/xzn/StarDesktop/"
     private let session = URLSession(configuration: .ephemeral)
-    private func sources() async -> [Bool] {
+    private func sources() async -> [Route] {
+        let mainland: [Route] = [.cnb, .githubMirror]
         switch UserDefaults.standard.string(forKey: "downloadSource") {
-        case "中国大陆": return [true]
-        case "GitHub": return [false]
+        case "中国大陆": return mainland
+        case "GitHub": return [.github]
         default:
             var china = Locale.current.region?.identifier == "CN"
             let request = URLRequest(url: URL(string: "https://www.cloudflare.com/cdn-cgi/trace")!, timeoutInterval: 4)
@@ -40,21 +58,43 @@ final class Updates: ObservableObject {
                let line = String(data: data, encoding: .utf8)?.components(separatedBy: .newlines).first(where: { $0.hasPrefix("loc=") && $0.count == 6 }) {
                 china = line == "loc=CN"
             }
-            return china ? [true,false] : [false]
+            return china ? mainland : [.github]
         }
     }
-    private func address(_ name: String, version: String?, mainland: Bool) async throws -> URL {
-        if !mainland {
+    private func openList(_ endpoint: String, _ body: [String: Any]) async throws -> Data {
+        var request = URLRequest(url: URL(string: mirror + "/api/fs/" + endpoint)!, timeoutInterval: 10)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await session.data(for: request)
+        guard (response as? HTTPURLResponse)?.statusCode == 200, data.count <= 256 * 1024 else {
+            throw URLError(.badServerResponse)
+        }
+        return data
+    }
+    private func latest(_ route: Route) async -> String? {
+        guard let data = try? await openList("list", ["path": folder + route.rawValue, "page": 1, "per_page": 0]),
+              let body = String(data: data, encoding: .utf8), !body.utf8.contains(0) else { return nil }
+        return owned(sd_latest_directory(body))
+    }
+    private func newest() async -> String? {
+        async let cnb = latest(.cnb)
+        async let mirror = latest(.githubMirror)
+        let versions = await [cnb, mirror]
+        return versions.compactMap { $0 }.max { $0.compare($1, options: .numeric) == .orderedAscending }
+    }
+    private func address(_ name: String, version: String?, route: Route) async throws -> URL {
+        if route == .github {
             let prefix = version.map { "download/v\($0)/" } ?? "latest/download/"
             return URL(string: github + prefix + name)!
         }
-        var request = URLRequest(url: URL(string: mirror + "/api/fs/get")!, timeoutInterval: 10)
-        request.httpMethod = "POST"
-        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        request.httpBody = try JSONEncoder().encode(["path": folder + name])
-        let (data, _) = try await session.data(for: request)
+        guard let version else { throw URLError(.fileDoesNotExist) }
+        return try await mirrorFile("\(route.rawValue)/v\(version)/\(name)")
+    }
+    private func mirrorFile(_ name: String) async throws -> URL {
+        let data = try await openList("get", ["path": folder + name])
         let listing = try JSONDecoder().decode(Listing.self, from: data)
-        guard listing.code == 200, listing.data?.name == (name as NSString).lastPathComponent else { throw URLError(.fileDoesNotExist) }
+        guard listing.code == 200, listing.data?.is_dir == false, listing.data?.name == (name as NSString).lastPathComponent else { throw URLError(.fileDoesNotExist) }
         var components = URLComponents(string: mirror + "/d" + folder + name)!
         if let sign = listing.data?.sign, !sign.isEmpty { components.queryItems = [URLQueryItem(name: "sign", value: sign)] }
         guard let address = components.url else { throw URLError(.badURL) }
@@ -100,7 +140,7 @@ final class Updates: ObservableObject {
                 do {
                     let url: URL
                     if mainland {
-                        url = try await address(catalog.folder + "/" + item.path, version: nil, mainland: true)
+                        url = try await mirrorFile(catalog.folder + "/" + item.path)
                     } else {
                         url = URL(string: "https://raw.githubusercontent.com/65658dsf/StarDeskTop/\(catalog.revision)/ui/\(item.path)")!
                     }
@@ -137,18 +177,29 @@ final class Updates: ObservableObject {
                     download(installer: true, install: true, automatic: true)
                 }
             }
-            routes = await sources()
-            for mainland in routes {
+            let routes = await sources()
+            var expected: String?
+            if routes.first != .github {
+                guard let number = await newest() else {
+                    message = "无法读取镜像版本列表，请重试或切换线路。"
+                    return
+                }
+                expected = number
+            }
+            for route in routes {
                 do {
-                    let url = try await address("latest.json", version: nil, mainland: mainland)
+                    let url = try await address("latest.json", version: expected, route: route)
                     let (data, response) = try await session.data(for: URLRequest(url: url, timeoutInterval: 12))
                     guard (response as? HTTPURLResponse)?.statusCode == 200, data.count < 65536 else { continue }
                     let latest = try JSONDecoder().decode(Release.self, from: data)
                     let parts = latest.version.components(separatedBy: ".")
-                    guard parts.count == 3, parts.allSatisfy({ UInt16($0).map { String($0) } == $0 }) else { continue }
+                    guard parts.count == 3, parts.allSatisfy({ UInt16($0).map { String($0) } == $0 }),
+                          route == .github || latest.version == expected else { continue }
+                    let newer = latest.version.compare(Self.version, options: .numeric) == .orderedDescending
+                    if newer && !latest.hasValidPackages { continue }
                     release = latest
-                    available = latest.version.compare(Self.version, options: .numeric) == .orderedDescending
-                    message = available ? "发现新版本 \(latest.version)" : "已是最新版本 \(Self.version)"
+                    available = newer
+                    message = (newer ? "发现新版本 \(latest.version)" : "已是最新版本 \(Self.version)") + " · " + route.label
                     return
                 } catch { continue }
             }
@@ -199,10 +250,11 @@ final class Updates: ObservableObject {
         message = "正在下载并校验…"
         Task {
             defer { busy = false }
-            routes = await sources()
-            for mainland in routes {
+            let routes = await sources()
+            for route in routes {
                 do {
-                    let url = try await address(pkg.filename, version: release.version, mainland: mainland)
+                    message = "正在下载并校验… · " + route.label
+                    let url = try await address(pkg.filename, version: release.version, route: route)
                     let (file, response) = try await session.download(from: url)
                     defer { try? FileManager.default.removeItem(at: file) }
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else { continue }

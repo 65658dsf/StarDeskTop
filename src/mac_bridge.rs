@@ -84,3 +84,12 @@ unsafe extern "C" fn sd_verify_update(
 extern "C" fn sd_default_media() -> *mut c_char {
     string(crate::MEDIA)
 }
+
+#[no_mangle]
+unsafe extern "C" fn sd_latest_directory(listing: *const c_char) -> *mut c_char {
+    let body = CStr::from_ptr(listing).to_string_lossy();
+    match crate::releases::latest_directory(&body) {
+        Ok([a, b, c]) => string(format!("{a}.{b}.{c}")),
+        Err(_) => std::ptr::null_mut(),
+    }
+}

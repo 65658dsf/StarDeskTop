@@ -20,20 +20,28 @@ struct Asset {
     sha256: String,
 }
 
+// Media is a separate, unversioned OpenList mount. Keep the original
+// pinned GitHub fallback independent of the release directory layout.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum MediaRoute {
+    OpenList,
+    GitHub,
+}
+
 impl Catalog {
-    fn open(&self, asset: &Asset, route: Route) -> Result<net::Response> {
+    fn open(&self, asset: &Asset, route: MediaRoute) -> Result<net::Response> {
         let timeout = if asset.size > 4 * 1024 * 1024 {
             45000
         } else {
             20000
         };
         match route {
-            Route::Mainland => {
-                let path = format!("{}/{}/{}", FOLDERS[0], self.folder, asset.path);
+            MediaRoute::OpenList => {
+                let path = format!("{}/{}/{}", ROOT, self.folder, asset.path);
                 let name = asset.path.rsplit('/').next().unwrap();
-                open_mirror(&path, name, timeout)?.context("默认壁纸尚未同步")
+                open_mirror(&path, name, timeout).context("默认壁纸尚未同步")
             }
-            Route::GitHub => {
+            MediaRoute::GitHub => {
                 let path = format!("/{REPO}/{}/ui/{}", self.revision, asset.path);
                 net::request("raw.githubusercontent.com", &path, None, timeout)
             }
@@ -99,9 +107,9 @@ pub fn first_use(root: &Path) -> bool {
 // Retry a transient failure once, requesting a fresh link. A slow offline first
 // request should not leave the installer waiting for another round of timeouts.
 fn fetch_one(
-    routes: &[Route],
+    routes: &[MediaRoute],
     had_progress: bool,
-    mut fetch: impl FnMut(Route) -> Result<()>,
+    mut fetch: impl FnMut(MediaRoute) -> Result<()>,
 ) -> Result<()> {
     let start = Instant::now();
     let mut last = anyhow::anyhow!("没有可用的壁纸下载源");
@@ -124,7 +132,11 @@ fn fetch_one(
 
 pub fn download(root: &Path, source: UpdateSource, mut on_file: impl FnMut()) -> Result<usize> {
     let catalog: Catalog = serde_json::from_str(stardesk_core::MEDIA)?;
-    let routes = Route::routes(source, || true);
+    let routes: &[MediaRoute] = match source {
+        UpdateSource::Mainland => &[MediaRoute::OpenList],
+        UpdateSource::GitHub => &[MediaRoute::GitHub],
+        UpdateSource::Auto => &[MediaRoute::OpenList, MediaRoute::GitHub],
+    };
     let mut added = 0;
     for item in &catalog.files {
         let target = root.join(&item.path);
@@ -156,14 +168,14 @@ mod tests {
     use super::*;
     #[test]
     fn retries_only_the_selected_sources_after_a_failed_file() -> Result<()> {
-        use Route::*;
+        use MediaRoute::*;
         let mut attempts = Vec::new();
-        fetch_one(&[Mainland, GitHub], true, |route| {
+        fetch_one(&[OpenList, GitHub], true, |route| {
             attempts.push(route);
             ensure!(attempts.len() == 3, "temporary failure");
             Ok(())
         })?;
-        assert_eq!(attempts, [Mainland, GitHub, Mainland]);
+        assert_eq!(attempts, [OpenList, GitHub, OpenList]);
         fetch_one(&[GitHub], false, |route| {
             assert_eq!(route, GitHub);
             Ok(())

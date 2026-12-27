@@ -4,8 +4,9 @@ pub mod install;
 pub mod media;
 mod net;
 use crate::config::UpdateSource;
-use anyhow::{bail, ensure, Context, Result};
+use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
+use stardesk_core::releases::{latest_directory, version};
 use std::{
     fs::{self, File},
     io::{Read, Write},
@@ -19,22 +20,9 @@ use std::{
 
 const REPO: &str = "65658dsf/StarDeskTop";
 const MIRROR: &str = "oss.xzncraft.cn";
-// The object storage backend treats path components as case-sensitive.
-const FOLDERS: [&str; 3] = ["/xzn/StarDesktop", "/stardesktop", "/xzn/stardesktop"];
+const ROOT: &str = "/xzn/StarDesktop";
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
-
-fn version(value: &str) -> Result<[u16; 3]> {
-    let mut fields = value.split('.');
-    let mut parts = [0; 3];
-    for part in &mut parts {
-        let field = fields.next().context("版本号不完整")?;
-        *part = field.parse()?;
-        ensure!(field == part.to_string(), "版本号格式不正确");
-    }
-    ensure!(fields.next().is_none(), "只接受正式版");
-    Ok(parts)
-}
 
 #[derive(Clone, Debug, Deserialize, serde::Serialize)]
 pub struct Release {
@@ -111,50 +99,106 @@ impl Release {
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Route {
-    Mainland,
+    Cnb,
+    GitHubMirror,
     GitHub,
 }
 
 impl Route {
     pub fn label(self) -> &'static str {
         match self {
-            Self::Mainland => "中国大陆 · OpenList",
-            Self::GitHub => "GitHub",
+            Self::Cnb => "CNB",
+            Self::GitHubMirror => "GitHub 镜像",
+            Self::GitHub => "GitHub 直连",
         }
     }
     fn routes(source: UpdateSource, mainland: impl FnOnce() -> bool) -> &'static [Self] {
+        const CHINA: &[Route] = &[Route::Cnb, Route::GitHubMirror];
         match source {
-            UpdateSource::Mainland => &[Self::Mainland],
-            UpdateSource::GitHub => &[Self::GitHub],
-            UpdateSource::Auto if mainland() => &[Self::Mainland, Self::GitHub],
-            UpdateSource::Auto => &[Self::GitHub],
+            UpdateSource::Mainland => CHINA,
+            UpdateSource::Auto if mainland() => CHINA,
+            _ => &[Self::GitHub],
         }
     }
-    fn open(self, package: Option<&Release>) -> Result<net::Response> {
-        let filename = package.map_or("latest.json", |p| &p.filename);
-        let timeout = if package.is_none() { 7000 } else { 20000 };
-        match self {
-            Self::GitHub => {
-                let path = match package {
-                    Some(p) => format!("/{REPO}/releases/download/v{}/{filename}", p.version),
-                    None => format!("/{REPO}/releases/latest/download/latest.json"),
-                };
-                net::request("github.com", &path, None, timeout)
-            }
-            Self::Mainland => {
-                for folder in FOLDERS {
-                    let path = format!("{folder}/{filename}");
-                    if let Some(response) = open_mirror(&path, filename, timeout)? {
-                        return Ok(response);
-                    }
-                }
-                bail!("大陆镜像暂未同步")
-            }
+    fn folder(self) -> Result<String> {
+        let name = match self {
+            Self::Cnb => "CNB",
+            Self::GitHubMirror => "GitHub-Mirror",
+            Self::GitHub => anyhow::bail!("直连无需镜像目录"),
+        };
+        Ok(format!("{ROOT}/{name}"))
+    }
+    fn latest(self) -> Result<[u16; 3]> {
+        let body = serde_json::json!({"path":self.folder()?, "page":1, "per_page":0});
+        latest_directory(&net::text(net::request(
+            MIRROR,
+            "/api/fs/list",
+            Some(&body.to_string()),
+            7000,
+        )?)?)
+    }
+    // A delayed sync on one provider must not hide a newer stable release.
+    // Compare in parallel, then pin both manifest attempts to the same version.
+    fn newest(
+        routes: &[Self],
+        lookup: impl Fn(Self) -> Result<[u16; 3]> + Sync,
+    ) -> Result<Option<String>> {
+        if routes == [Self::GitHub] {
+            return Ok(None);
         }
+        let [a, b, c] = std::thread::scope(|scope| {
+            let tasks: Vec<_> = routes
+                .iter()
+                .map(|route| scope.spawn(|| lookup(*route)))
+                .collect();
+            tasks
+                .into_iter()
+                .filter_map(|task| task.join().ok()?.ok())
+                .max()
+        })
+        .context("无法读取镜像版本列表，请重试或切换线路")?;
+        Ok(Some(format!("{a}.{b}.{c}")))
+    }
+    fn open(self, filename: &str, number: Option<&str>) -> Result<net::Response> {
+        let timeout = if filename == "latest.json" {
+            7000
+        } else {
+            20000
+        };
+        if self == Self::GitHub {
+            let path = match number {
+                Some(v) => format!("/{REPO}/releases/download/v{v}/{filename}"),
+                None => format!("/{REPO}/releases/latest/download/latest.json"),
+            };
+            return net::request("github.com", &path, None, timeout);
+        }
+        let v = number.context("缺少镜像版本号")?;
+        open_mirror(
+            &format!("{}/v{v}/{filename}", self.folder()?),
+            filename,
+            timeout,
+        )
+    }
+    fn check(self, expected: Option<&str>) -> Result<Release> {
+        let response = self
+            .open("latest.json", expected)
+            .context("无法连接更新源，请重试或切换线路")?;
+        Self::checked_manifest(&net::text(response)?, expected)
+    }
+    fn checked_manifest(body: &str, expected: Option<&str>) -> Result<Release> {
+        let release = Release::parse(body).context("更新信息无效，请稍后重试")?;
+        ensure!(
+            expected.is_none_or(|v| v == release.version),
+            "版本清单与镜像目录不匹配"
+        );
+        if release.newer() {
+            release.authorize()?;
+        }
+        Ok(release)
     }
 }
 
-fn open_mirror(path: &str, filename: &str, timeout: i32) -> Result<Option<net::Response>> {
+fn open_mirror(path: &str, filename: &str, timeout: i32) -> Result<net::Response> {
     let body = serde_json::json!({"path":path}).to_string();
     let info: serde_json::Value = serde_json::from_str(&net::text(net::request(
         MIRROR,
@@ -162,9 +206,7 @@ fn open_mirror(path: &str, filename: &str, timeout: i32) -> Result<Option<net::R
         Some(&body),
         7000,
     )?)?)?;
-    if info["code"] != 200 {
-        return Ok(None);
-    }
+    ensure!(info["code"] == 200, "镜像文件暂不可用");
     ensure!(
         info["data"]["name"] == filename && info["data"]["is_dir"] == false,
         "镜像文件名不匹配"
@@ -181,7 +223,7 @@ fn open_mirror(path: &str, filename: &str, timeout: i32) -> Result<Option<net::R
         url.push_str("?sign=");
         url.push_str(sign);
     }
-    net::request(MIRROR, &url, None, timeout).map(Some)
+    net::request(MIRROR, &url, None, timeout)
 }
 
 struct Partial(PathBuf);
@@ -372,16 +414,25 @@ impl Controller {
                 }
             };
             let mut result = Err(anyhow::anyhow!("无法连接更新服务"));
-            for (i, &route) in Route::routes(source, net::mainland).iter().enumerate() {
+            let routes = Route::routes(source, net::mainland);
+            let expected = if download.is_none() {
+                match Route::newest(routes, Route::latest) {
+                    Ok(number) => number,
+                    Err(error) => return send(Event::Finished(Err(error))),
+                }
+            } else {
+                None
+            };
+            for (i, &route) in routes.iter().enumerate() {
                 if cancel.load(Ordering::Relaxed) {
                     break;
                 }
                 send(Event::Route(route, i != 0));
                 result = (|| {
-                    let response = route
-                        .open(download.as_ref().map(|(_, release)| release))
-                        .context("无法连接下载源，请重试或切换线路")?;
                     if let Some((dir, release)) = &download {
+                        let response = route
+                            .open(&release.filename, Some(&release.version))
+                            .context("无法连接下载源，请重试或切换线路")?;
                         let mut last = Instant::now();
                         let path = save_package(response, dir, release, |bytes| {
                             ensure!(!cancel.load(Ordering::Relaxed), "已取消");
@@ -393,12 +444,7 @@ impl Controller {
                         })?;
                         Ok(Outcome::Saved(path))
                     } else {
-                        let release = Release::parse(&net::text(response)?)
-                            .context("更新信息无效，请稍后重试")?;
-                        if release.newer() {
-                            release.authorize()?;
-                        }
-                        Ok(Outcome::Checked(release))
+                        route.check(expected.as_deref()).map(Outcome::Checked)
                     }
                 })();
                 if result.is_ok() {
@@ -649,7 +695,7 @@ mod tests {
         use Route::*;
         assert_eq!(
             Route::routes(UpdateSource::Auto, || true),
-            &[Mainland, GitHub]
+            &[Cnb, GitHubMirror]
         );
         assert_eq!(Route::routes(UpdateSource::Auto, || false), &[GitHub]);
         assert_eq!(
@@ -658,8 +704,37 @@ mod tests {
         );
         assert_eq!(
             Route::routes(UpdateSource::Mainland, || unreachable!()),
-            &[Mainland]
+            &[Cnb, GitHubMirror]
         );
+    }
+
+    #[test]
+    fn mainland_checks_the_newest_stable_version_even_when_one_mirror_lags() -> Result<()> {
+        use Route::*;
+        let routes = Route::routes(UpdateSource::Mainland, || unreachable!());
+        assert_eq!(Cnb.folder()?, "/xzn/StarDesktop/CNB");
+        assert_eq!(GitHubMirror.folder()?, "/xzn/StarDesktop/GitHub-Mirror");
+        assert_eq!(Route::newest(&[GitHub], |_| unreachable!())?, None);
+        for latest in routes {
+            let number = Route::newest(routes, |route| {
+                Ok(if route == *latest {
+                    [1, 10, 0]
+                } else {
+                    [1, 9, 99]
+                })
+            })?;
+            assert_eq!(number.as_deref(), Some("1.10.0"));
+            let one_offline = Route::newest(routes, |route| {
+                ensure!(route == *latest, "offline");
+                Ok([1, 10, 0])
+            })?;
+            assert_eq!(one_offline, number);
+        }
+        assert!(Route::newest(routes, |_| anyhow::bail!("offline")).is_err());
+        let body = manifest().to_string().replace("1.10.0", VERSION);
+        assert!(Route::checked_manifest(&body, Some(VERSION)).is_ok());
+        assert!(Route::checked_manifest(&body, Some("9.8.7")).is_err());
+        Ok(())
     }
 
     #[test]
@@ -686,12 +761,13 @@ mod tests {
     #[test]
     #[ignore = "downloads the public stable release to an isolated test directory"]
     fn live_release_download() -> Result<()> {
-        let route = if std::env::var_os("STARDESK_TEST_OPENLIST").is_some() {
-            Route::Mainland
-        } else {
-            Route::GitHub
+        let route = match std::env::var("STARDESK_TEST_OPENLIST").as_deref() {
+            Ok("GitHub-Mirror") => Route::GitHubMirror,
+            Ok(_) => Route::Cnb,
+            Err(_) => Route::GitHub,
         };
-        let release = Release::parse(&net::text(route.open(None)?)?)?;
+        let expected = Route::newest(&[route], Route::latest)?;
+        let release = route.check(expected.as_deref())?;
         ensure!(stardesk_core::signature::verify(
             &release.version,
             &release.filename,
@@ -700,7 +776,12 @@ mod tests {
             &release.signature
         ));
         let dir = crate::config::data_dir()?.join("Updates");
-        let package = save_package(route.open(Some(&release))?, &dir, &release, |_| Ok(()))?;
+        let package = save_package(
+            route.open(&release.filename, Some(&release.version))?,
+            &dir,
+            &release,
+            |_| Ok(()),
+        )?;
         println!(
             "{} {} {} {}",
             route.label(),

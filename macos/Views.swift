@@ -277,6 +277,7 @@ struct SettingsView: View {
                 Picker("下载线路", selection: $source) {
                     ForEach(["自动","中国大陆","GitHub"], id: \.self) { Text($0) }
                 }.frame(width: 240)
+                .help("中国大陆优先使用 CNB，失败时切换到 GitHub 镜像。其他地区直连 GitHub。")
                 Text(updates.message).foregroundStyle(.secondary)
                 HStack {
                     Button("检查更新", action: updates.check)

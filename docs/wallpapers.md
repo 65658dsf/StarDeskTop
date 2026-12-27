@@ -1,6 +1,6 @@
 # 默认壁纸
 
-从 1.0.3 开始，安装时或便携版首次启动时从 [OSS](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载。图片放在 `Wallpapers/Default/images`，视频和封面放在 `Wallpapers/Default/videos`。删除后刷新即可，重启不会自动补回。需要恢复时在设置中点「补齐默认壁纸」。
+从 1.0.3 开始，安装时或便携版首次启动时从 [OpenList 默认壁纸目录](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载。图片放在 `Wallpapers/Default/images`，视频和封面放在 `Wallpapers/Default/videos`。删除后刷新即可，重启不会自动补回。需要恢复时在设置中点「补齐默认壁纸」。
 
 ## 柠柠 · 星光花嫁 4K
 

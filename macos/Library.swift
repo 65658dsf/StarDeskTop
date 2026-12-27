@@ -149,6 +149,9 @@ enum Library {
     }
 
     static func selfTest() async throws {
+        let listing = #"{"code":200,"data":{"content":[{"name":"v1.9.0","is_dir":true},{"name":"v1.10.0","is_dir":true}]}}"#
+        precondition(owned(sd_latest_directory(listing)) == "1.10.0")
+        precondition(owned(sd_latest_directory("{}")) == nil)
         let catalog = try MediaCatalog.read()
         precondition(catalog.files.count == 7)
         let walls = defaults(adjacent)

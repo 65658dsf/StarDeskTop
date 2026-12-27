@@ -1,4 +1,4 @@
-# 发布和同步
+# 发布与镜像校验
 
 ## 发布正式版
 
@@ -16,28 +16,26 @@ git push origin "v$version"
 - **Windows** 运行 Rust 检查和测试，生成便携 ZIP 与安装 EXE。在隔离的构建机上静默安装、比对文件、验证便携更新仅提取两个程序，并确认原安装路径仍然有效，模拟用户删除默认素材后升级，最后检查卸载会保留个人文件。
 - **macOS** 正式发布使用 Intel 构建机，完整试跑使用 Apple 芯片构建机。两者都分别编译 arm64 和 x86_64，合并通用程序。构建三个 PKG 和一个通用 ZIP，检查架构、应用本地签名和安装内容，分别使用本机兼容的 PKG 和通用 ZIP 验证原位替换与回退，运行程序自检，安装通用 PKG 并验证五个页面和桌面播放器的启动与退出。发布包未使用 Developer ID 签名或公证。
 - **发布** 使用 Python 3.11 或更高版本运行 `scripts/release.py --sign`，检查 ZIP 仅包含程序与文档，并核对仓库中的媒体文件，生成 `SHA256SUMS.txt` 与 `latest.json`。清单顶层保留 Windows 便携版字段，`packages` 包含全部六个包。发布说明来自 `docs/releases/版本号.md`。
-- **素材清单** 存放在 `scripts/media.json`，程序仅内置路径、大小、校验值和备用的 GitHub 提交号。维护者手动将 `ui/images` 和 `ui/videos` 清单中的七个原文件分别放进 [Wallpapers/Default](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下的 `images` 和 `videos`。更新素材时使用新文件名，并更新清单、备用提交号、`src/lib.rs` 和 Mac 自检。发布工作流只同步安装包、便携包和版本信息。两个平台均从空目录打包，勿把本地 `dist` 整个目录上传。
+- **素材清单** 存放在 `scripts/media.json`，程序仅内置路径、大小、校验值和备用的 GitHub 提交号。[Wallpapers/Default](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 是独立挂载的默认壁纸目录。请核对其中的五张静态图、视频和封面与清单一致。更新素材时使用新文件名，并更新清单、备用提交号、`src/lib.rs` 和 Mac 自检。发布工作流不会修改壁纸。两个平台均从空目录打包，勿把本地 `dist` 整个目录上传。
 
 ## 更新签名
 
 发布工作流在 Ubuntu 上使用 OpenSSL 3 和 Actions 密钥 `STARDESK_UPDATE_SIGNING_KEY`（Base64 编码的 Ed25519 PKCS#8 DER）。客户端内置 `src/update-key.txt` 中的公钥。工作流核对公钥后，对每个包的版本、文件名、字节数和 SHA-256 一起签名。密钥缺失或不匹配会中止发布。不要随意删除或覆盖密钥，换钥前需要用旧密钥发布能识别新公钥的过渡版本。
 
-## 配置 OpenList 镜像
+## 核对下载源
 
-1. **确认目录**。大陆镜像使用 [`/xzn/StarDesktop`](https://oss.xzncraft.cn/xzn/StarDesktop)。对象存储区分大小写。访客可以读取和下载，不能上传。
-2. **创建发布账号**。从后台左侧「用户 → 添加」建立专用账号，把基本路径设成 `/xzn/StarDesktop`，只授予读写该目录所需的权限。后续同步需要允许覆盖同名的版本清单。
-3. **添加密钥**。在[仓库 Actions 密钥](https://github.com/65658dsf/StarDeskTop/settings/secrets/actions)点击 **New repository secret**，分别创建 `OPENLIST_USERNAME` 和 `OPENLIST_PASSWORD`。以后的正式版会自动同步。工作流也兼容 `OPENLIST_TOKEN`，优先使用专用账号。
+更新包按下载源和版本号分目录。每个正式版目录应包含两份 ZIP、一个安装 EXE、三份 PKG、`SHA256SUMS.txt` 和 `latest.json`。请保持文件名和内容与 GitHub Release 一致。
 
-> OpenList「设置 → 其他」中的管理令牌可访问全站。优先使用目录受限的发布账号。请勿把任何密钥写进代码、客户端或发布包。
+| 来源 | 1.0.3 目录示例 |
+| --- | --- |
+| 中国大陆首选 | [CNB/v1.0.3](https://oss.xzncraft.cn/xzn/StarDesktop/CNB/v1.0.3) |
+| 中国大陆备用 | [GitHub-Mirror/v1.0.3](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror/v1.0.3) |
+| 其他地区 | [GitHub Release v1.0.3](https://github.com/65658dsf/StarDeskTop/releases/tag/v1.0.3) |
 
-### 下载加速与上传超时
+大陆客户端从 OpenList 的 `CNB` 和 `GitHub-Mirror` 目录中取最新正式版，忽略预发布目录。清单版本必须与目录一致。直连客户端从 GitHub 的 `releases/latest/download/latest.json` 获取版本，再从对应标签下载。
 
-客户端仍通过 OpenList 获取文件。挂载的「自定义主机」指向 `https://oss-ap-gz.xzncraft.cn`，由 EdgeOne 从广州 COS 分发文件。OpenList 路径 `/xzn/StarDesktop/` 对应桶内的 `/StarDesktop/`。上传继续使用原有 COS 端点。
+## 发布后检查
 
-如果上传进度到达 100% 后提示 554，先刷新目录并核对文件大小和 SHA-256。文件可能已写入，只有应答超时。EdgeOne 对 `oss.xzncraft.cn` 的 `/api/fs/put`、`/api/fs/form` 和分片上传的 `init`、`chunk`、`complete` 接口单独设置 120 秒 HTTP 应答超时。工作流会在上传后通过访客入口校验内容。
+OpenList 通过 Releases 挂载展示文件。GitHub 工作流只发布 GitHub Release，CNB 端需要同步同一标签和八个原始文件。工作流不再登录 OpenList 或写入存储桶。
 
-## 补传或手动维护
-
-没有配置 OpenList 密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**，保持两项测试选项均未勾选。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。
-
-手动维护时，将发布页的两份 ZIP、一个安装 EXE 和三份 PKG 原样上传到上述目录，再上传 `SHA256SUMS.txt`，最后覆盖 `latest.json`。请保留所有包的原始文件名和内容。使用 StarDesk 的「设置 → 软件更新 → 中国大陆 → 检查更新」验证镜像。
+正式发布后，`scripts/mirror.ps1` 以访客身份从两个挂载下载文件，逐个对比 SHA-256。一处尚未同步时会给出警告，两处均未通过则检查失败。可以在 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml) 选择 **Run workflow**，分支选 **main**，保持两项测试均未勾选，重新核对最新正式版。此操作不会重新发布。

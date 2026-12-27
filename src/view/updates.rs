@@ -167,13 +167,13 @@ impl Painter<'_, '_> {
         }
 
         let route = match updates.route {
-            Some(_) if updates.fallback => "已回退到 GitHub",
+            Some(_) if updates.fallback => "已切换到 GitHub 镜像",
             Some(route) => route.label(),
             None if updates.busy() => "正在选择线路…",
             None => match self.m.cfg.update_source {
                 UpdateSource::Auto => "根据网络地区自动选择",
-                UpdateSource::Mainland => "中国大陆 · OpenList",
-                UpdateSource::GitHub => "GitHub",
+                UpdateSource::Mainland => "CNB / GitHub 镜像",
+                UpdateSource::GitHub => "GitHub 直连",
             },
         };
         self.soft([left, y + 405., 185., 36.], route);

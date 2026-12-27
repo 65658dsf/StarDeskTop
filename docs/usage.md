@@ -2,7 +2,7 @@
 
 ## 下载安装
 
-在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)或 [OpenList 大陆镜像](https://oss.xzncraft.cn/xzn/StarDesktop)中找最新版本。每台电脑只需要下载一个包。
+在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载，或在 [CNB](https://oss.xzncraft.cn/xzn/StarDesktop/CNB) 和 [GitHub 镜像](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror) 中打开最新的版本目录，例如 `v1.0.3`。每台电脑只需要下载一个包。
 
 | 系统 | 安装版 | 便携版 |
 | --- | --- | --- |
@@ -11,7 +11,7 @@
 
 **下载默认壁纸** 1.0.3 起，安装包和便携包只包含程序和文档。Windows 安装时默认勾选「下载默认壁纸」，可以取消。Mac 安装到用户目录后尝试下载。便携版首次启动时自动下载，已有默认目录的用户会保留原样。没有网络仍可使用自己的壁纸。
 
-**删除与恢复** 五张静态图放在 `Wallpapers/Default/images`，4K 视频和封面放在 `Wallpapers/Default/videos`，共约 48 MiB。删除后刷新即可，升级和重启都不会补回。想恢复或下载中断时，在设置中点「补齐默认壁纸」，已存在的文件会跳过。下载会先检查大小和 SHA-256，校验通过才写入正式文件。自动线路优先从 [OSS 默认壁纸目录](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载，失败时可从项目固定版本的 GitHub 原文件获取。指定线路时只使用所选来源。
+**删除与恢复** 五张静态图放在 `Wallpapers/Default/images`，4K 视频和封面放在 `Wallpapers/Default/videos`，共约 48 MiB。删除后刷新即可，升级和重启都不会补回。想恢复或下载中断时，在设置中点「补齐默认壁纸」，已存在的文件会跳过。下载会先检查大小和 SHA-256，校验通过才写入正式文件。默认壁纸独立于更新包。自动线路优先从 [OpenList 默认壁纸目录](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载，失败时可从项目固定版本的 GitHub 原文件获取。指定线路时只使用所选来源。
 
 ### macOS
 
@@ -45,11 +45,13 @@
 
 | 下载线路 | 何时使用 |
 | --- | --- |
-| 自动 | 中国大陆优先访问 OpenList，镜像暂不可用时尝试 GitHub。其他地区直接使用 GitHub。 |
-| 中国大陆 | 只使用 [OpenList 大陆镜像](https://oss.xzncraft.cn/xzn/StarDesktop)。镜像尚未同步时可手动切换到 GitHub。 |
+| 自动 | 中国大陆使用下方的大陆线路，其他地区直连 GitHub。 |
+| 中国大陆 | 比较 CNB 和 GitHub 镜像的正式版本。优先从 CNB 下载最新版本，下载或校验失败时尝试同版本的 GitHub 镜像。 |
 | GitHub | 只使用 [StarDeskTop 的正式发布页](https://github.com/65658dsf/StarDeskTop/releases/latest)。 |
 
-自动选线会通过 HTTPS 请求 Cloudflare 的 `/cdn-cgi/trace`，读取出口网络的地区码。读取失败时参考 Windows 地区设置。手动选择线路会跳过这一步。网络服务可见连接所用的 IP 地址。检查更新不会发送壁纸、桌面文件、便签或账号信息。
+自动选线会通过 HTTPS 请求 Cloudflare 的 `/cdn-cgi/trace`，读取出口网络的地区码。读取失败时参考系统地区设置。手动选择线路会跳过这一步。网络服务可见连接所用的 IP 地址。检查更新不会发送壁纸、桌面文件、便签或账号信息。
+
+> 已安装 1.0.3 或更早版本的用户，若大陆线路无法检查更新，请在「设置 → 软件更新」中选择「GitHub」或手动下载新版。旧客户端从镜像根目录读取更新清单。
 
 无论选择哪条线路，客户端都会核对发布签名、文件大小和 SHA-256。Windows 更新包保存在 `%LOCALAPPDATA%\StarDesk\Updates`。若更新被取消或失败，可重新检查更新或从正式发布页手动下载。
 
