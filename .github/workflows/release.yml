@@ -73,7 +73,9 @@ jobs:
   macos:
     name: macOS · Apple silicon, Intel and universal
     if: github.event_name == 'push' || inputs.check_only || inputs.test_intel
-    runs-on: ${{ inputs.test_intel && 'macos-15-intel' || 'macos-latest' }}
+    # The Intel host cross-builds both slices. Keep the full manual check on
+    # Apple silicon so both host architectures can be exercised independently.
+    runs-on: ${{ (github.event_name == 'push' || inputs.test_intel) && 'macos-15-intel' || 'macos-latest' }}
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
