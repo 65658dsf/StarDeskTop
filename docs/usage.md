@@ -10,6 +10,8 @@
 | Windows x86（32 位） | `windows-x86-setup.exe` | `windows-x86.zip` |
 | macOS 13 及以上 | Apple 芯片选 `macos-arm64.pkg`，Intel 选 `macos-x64.pkg`，两者通用选 `macos-universal.pkg` | `macos-universal.zip` |
 
+**安装语言** Windows 安装向导自动跟随当前用户的显示语言，支持简体中文、繁体中文和英文。其他语言默认显示英文。更换系统显示语言后重新安装，向导会使用新语言，并保留原安装路径。
+
 **下载默认壁纸** 1.0.3 起，安装包和便携包只包含程序和文档。Windows 安装时默认勾选「下载默认壁纸」，可以取消。Mac 安装到用户目录后尝试下载。便携版在首次启动时检查。全新安装时，如果 `Wallpapers` 里已有个人壁纸、导入项目或默认壁纸，就会跳过下载。手动覆盖安装和自动更新也会跳过，即使整个 `Wallpapers` 目录已被删除。没有网络仍可使用自己的壁纸。
 
 **删除与恢复** 五张静态图放在 `Wallpapers/Default/images`，4K 视频和封面放在 `Wallpapers/Default/videos`，共约 48 MiB。删除后刷新即可，升级和重启都不会补回。想恢复或下载中断时，在设置中点「补齐默认壁纸」，已存在的文件会跳过。下载会先检查大小和 SHA-256，校验通过才写入正式文件。默认壁纸独立于更新包。自动线路优先从 [OpenList 默认壁纸目录](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载，失败时可从项目固定版本的 GitHub 原文件获取。指定线路时只使用所选来源。

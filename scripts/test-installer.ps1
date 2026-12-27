@@ -9,14 +9,27 @@ $testRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
 $destination = Join-Path $testRoot '自定义 StarDesk'
 $reference = Join-Path $testRoot 'portable'
 Expand-Archive -Path "dist\StarDesk-*-windows-$Architecture.zip" -DestinationPath $reference
-function Invoke-Setup([switch]$Remember, [switch]$Updating) {
+$systemLanguage = switch -Regex ((Get-UICulture).Name) {
+    '^zh-(TW|HK|MO|Hant)' { 'zh_TW'; break }
+    '^zh-' { 'zh_CN'; break }
+    default { 'en' }
+}
+function Invoke-Setup([switch]$Remember, [switch]$Updating, [string]$Language) {
     $flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/TASKS=wallpapers','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS')
+    $state = Join-Path $testRoot "$([guid]::NewGuid()).inf"
+    $flags += ('/SAVEINF="' + $state + '"')
+    if ($Language) { $flags += "/LANG=$Language" }
     if ($Updating) { $flags += '/STARDESKUPDATE=1' }
     if (!$Remember) { $flags += ('/DIR="' + $destination + '"') }
     $p = Start-Process -FilePath $setup -WindowStyle Hidden -Wait -PassThru -ArgumentList $flags
     if ($p.ExitCode) { throw "Installer returned $($p.ExitCode)" }
+    $expected = if ($Language) { $Language } else { $systemLanguage }
+    if ((Get-Content -LiteralPath $state) -cnotcontains "Lang=$expected") {
+        throw "Expected installer language $expected."
+    }
 }
-Invoke-Setup
+# The next install must re-detect the display language and still remember the path.
+Invoke-Setup -Language zh_CN
 foreach ($file in Get-ChildItem -LiteralPath $reference -File -Recurse) {
     $copy = Join-Path $destination ([IO.Path]::GetRelativePath($reference, $file.FullName))
     if ((Get-FileHash -LiteralPath $file.FullName).Hash -ne (Get-FileHash -LiteralPath $copy).Hash) {
@@ -57,7 +70,7 @@ if ((Test-Path -LiteralPath $example) -or (Get-Content -LiteralPath $personal) -
 $library = Join-Path $destination 'Wallpapers'
 Rename-Item -LiteralPath $library -NewName 'saved-media'
 $personal = Join-Path $destination 'saved-media\personal.txt'
-Invoke-Setup -Remember
+Invoke-Setup -Remember -Language zh_TW
 if ((Test-Path -LiteralPath "$library\Default") -or !(Test-Path -LiteralPath "$library\.defaults-initialized")) {
     throw 'Reinstall restored a deleted library.'
 }

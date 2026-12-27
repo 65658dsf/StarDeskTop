@@ -9,6 +9,10 @@ DefaultDirName={localappdata}\Programs\StarDesk
 DefaultGroupName=StarDesk
 UsePreviousAppDir=yes
 UsePreviousTasks=yes
+; Follow the current Windows display language even after an English-only install.
+UsePreviousLanguage=no
+LanguageDetectionMethod=uilanguage
+ShowLanguageDialog=no
 Uninstallable=not PortableUpdate
 CreateUninstallRegKey=not PortableUpdate
 DisableDirPage=no
@@ -29,8 +33,21 @@ CloseApplications=yes
 RestartApplications=no
 VersionInfoVersion={#Version}.0
 
+[Languages]
+Name: "en"; MessagesFile: "compiler:Default.isl"
+Name: "zh_CN"; MessagesFile: "compiler:Languages\ChineseSimplified.isl"
+Name: "zh_TW"; MessagesFile: "compiler:Languages\ChineseTraditional.isl"
+
+[CustomMessages]
+en.DownloadWallpapers=Download default wallpapers (about 48 MB)
+zh_CN.DownloadWallpapers=下载默认壁纸（约 48 MB）
+zh_TW.DownloadWallpapers=下載預設桌布（約 48 MB）
+en.DownloadingWallpapers=Downloading default wallpapers…
+zh_CN.DownloadingWallpapers=正在下载默认壁纸，请稍候…
+zh_TW.DownloadingWallpapers=正在下載預設桌布，請稍候…
+
 [Tasks]
-Name: "wallpapers"; Description: "下载默认壁纸（约 48 MB）"; GroupDescription: "StarDesk"; Check: OfferWallpapers
+Name: "wallpapers"; Description: "{cm:DownloadWallpapers}"; GroupDescription: "StarDesk"; Check: OfferWallpapers
 Name: "desktop"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
@@ -44,7 +61,7 @@ Name: "{autoprograms}\StarDesk"; Filename: "{app}\StarDesk.exe"; Check: not Port
 Name: "{autodesktop}\StarDesk"; Filename: "{app}\StarDesk.exe"; Tasks: desktop; Check: not PortableUpdate
 
 [Run]
-Filename: "{app}\StarDesk.exe"; Parameters: "--install-wallpapers"; StatusMsg: "正在下载默认壁纸，请稍候…"; Flags: runhidden waituntilterminated; Tasks: wallpapers; Check: FreshInstall
+Filename: "{app}\StarDesk.exe"; Parameters: "--install-wallpapers"; StatusMsg: "{cm:DownloadingWallpapers}"; Flags: runhidden waituntilterminated; Tasks: wallpapers; Check: FreshInstall
 Filename: "{app}\StarDesk.exe"; Description: "{cm:LaunchProgram,StarDesk}"; Flags: nowait postinstall skipifsilent; Check: not PortableUpdate
 
 [Code]

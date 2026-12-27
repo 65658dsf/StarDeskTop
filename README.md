@@ -72,7 +72,7 @@
 
 **Windows** 在 x64 开发机上构建 x64 和 x86 包。需要 Rust 稳定版 MSVC 工具链、Visual Studio 的「使用 C++ 的桌面开发」、Windows SDK（含 `rc.exe` 和 `fxc.exe`）以及 Windows 媒体组件。管理界面使用 Win32、Direct3D 11、Direct2D 和 DirectWrite。独立播放器与管理程序一同编译。
 
-在项目根目录打开 PowerShell。构建安装包需要 Inno Setup 6.3 或更新版本，只构建便携包可给打包命令加 `-PortableOnly`。
+在项目根目录打开 PowerShell。打包脚本优先使用带简繁中文语言文件的本地 Inno Setup。缺少这些文件时，脚本会从 NuGet 下载并校验 Inno Setup 7.1.1，缓存在 Cargo 构建目录中。只构建便携包可加 `-PortableOnly`，跳过这一步。
 
 ```powershell
 cargo fetch --locked

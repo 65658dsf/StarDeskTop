@@ -4,6 +4,35 @@ param(
     [ValidateSet('x64','x86')][string]$Architecture = 'x64'
 )
 $ErrorActionPreference = 'Stop'
+
+function Get-InnoSetupCompiler([string]$Stage, [string]$TargetDir) {
+    $candidates = @(Get-Command ISCC.exe -All -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source)
+    foreach ($root in $env:ProgramFiles, [Environment]::GetFolderPath('ProgramFilesX86'), "$env:LOCALAPPDATA\Programs") {
+        $candidates += @(Get-ChildItem -Path "$root\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -ExpandProperty FullName)
+    }
+    foreach ($path in $candidates) {
+        $languages = Join-Path (Split-Path -Parent $path) 'Languages'
+        if ((Test-Path -LiteralPath "$languages\ChineseSimplified.isl") -and
+            (Test-Path -LiteralPath "$languages\ChineseTraditional.isl")) { return $path }
+    }
+
+    # Older build hosts lack the Chinese translations. Use a verified, build-only
+    # copy of the compiler without installing anything on the host.
+    $package = 'tools.innosetup.7.1.1.nupkg'
+    $hash = '116CC1548C861F2F9BB9AEF9B3017ED834E49804B6435853A8B6BA2E8F76BA67'
+    $archive = Join-Path $TargetDir $package
+    if (!(Test-Path -LiteralPath $archive) -or (Get-FileHash -LiteralPath $archive).Hash -ne $hash) {
+        $download = Join-Path $Stage $package
+        Invoke-WebRequest -Uri "https://api.nuget.org/v3-flatcontainer/tools.innosetup/7.1.1/$package" -OutFile $download
+        if ((Get-FileHash -LiteralPath $download).Hash -ne $hash) { throw 'Inno Setup package checksum mismatch.' }
+        Copy-Item -LiteralPath $download -Destination $archive -Force
+    }
+    $compilerDir = Join-Path $Stage 'compiler'
+    [System.IO.Compression.ZipFile]::ExtractToDirectory($archive, $compilerDir)
+    return (Join-Path $compilerDir 'tools\ISCC.exe')
+}
+
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')
 try {
     $metadata = cargo metadata --no-deps --locked --format-version 1 | ConvertFrom-Json
@@ -36,12 +65,7 @@ try {
     Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal -Force
     Get-Item -LiteralPath $zip | Select-Object FullName,Length
     if (!$PortableOnly) {
-        $compiler = (Get-Command ISCC.exe -ErrorAction SilentlyContinue).Source
-        if (!$compiler) {
-            $compiler = Get-ChildItem -Path (([Environment]::GetFolderPath('ProgramFilesX86')) + '\Inno Setup *\ISCC.exe'),"$env:ProgramFiles\Inno Setup *\ISCC.exe" -ErrorAction SilentlyContinue |
-                Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
-        }
-        if (!$compiler) { throw 'Install Inno Setup 6.3 or later, or specify -PortableOnly.' }
+        $compiler = Get-InnoSetupCompiler $stage $metadata.target_directory
         $defines = @()
         if ($Architecture -eq 'x86') { $defines += '/DX86Build' }
         & $compiler /Qp @defines "/DStage=$stage" "/DVersion=$version" "/O$out" "/F$prefix-setup" "$PSScriptRoot\StarDesk.iss"
