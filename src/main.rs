@@ -191,7 +191,7 @@ impl Desk {
         let hwnd = native::main_window()?;
         let acrylic = native::acrylic(hwnd, cfg.glass);
         let gpu = Gpu::new()?;
-        let mut main = Screen::new(&gpu, hwnd)?;
+        let mut main = Screen::manager(&gpu, hwnd)?;
         main.drops = file_drop::Registration::new(hwnd).ok();
         let fallback = Background::open(&gpu, None)?;
         let mut d = Self {
@@ -1328,7 +1328,6 @@ impl Desk {
                 if self.starting.as_ref().is_some_and(|s| s.id != id) {
                     self.starting = None;
                 }
-                self.panel.expanded = false;
                 self.panel.selection = if self.current().as_deref() == Some(id) {
                     None
                 } else {
@@ -1340,6 +1339,7 @@ impl Desk {
                     self.sync_preview()?;
                     return Err(e);
                 }
+                self.panel.set_expanded(false, Instant::now());
             }
             "back" => {
                 self.starting = None;
@@ -1347,14 +1347,8 @@ impl Desk {
                 self.panel.manual_pause = false;
                 self.sync_preview()?;
             }
-            "filter" => {
-                self.panel.filter = id.parse()?;
-                self.panel.reset_scroll();
-            }
-            "expand" => {
-                self.panel.expanded = !self.panel.expanded;
-                self.panel.reset_scroll();
-            }
+            "filter" => self.panel.select_filter(id.parse()?, Instant::now()),
+            "expand" => self.panel.toggle_shelf(Instant::now()),
             "full" => self.panel.full = !self.panel.full,
             "apply" => self.apply(id)?,
             "reset" => self.reset()?,
@@ -2342,11 +2336,12 @@ impl Desk {
         }
         let mut presented = false;
         if self.visible && self.dirty {
-            presented = self
-                .main
-                .frame(&mut self.gpu, self.panel.animating(), |g, s| {
-                    view::draw(g, s, &mut self.panel, &model, bg)
-                })?;
+            // Keep continuous scrolling paced. Waiting for vertical sync here
+            // stalls input and video decoding during short transitions.
+            let wait = self.panel.animating() && !self.panel.transitioning();
+            presented = self.main.frame(&mut self.gpu, wait, |g, s| {
+                view::draw(g, s, &mut self.panel, &model, bg)
+            })?;
             if presented {
                 if let Some(drops) = &self.main.drops {
                     drops.present(&self.panel.hits[&(self.main.hwnd.0 as usize)]);

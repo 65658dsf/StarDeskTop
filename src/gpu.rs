@@ -75,6 +75,8 @@ pub struct Screen {
     retry_at: Option<Instant>,
     failures: u8,
 }
+pub struct Snapshot(ID2D1Bitmap1);
+
 impl Drop for Screen {
     fn drop(&mut self) {
         self.close_window();
@@ -92,6 +94,13 @@ impl Screen {
         }
     }
     pub fn new(g: &Gpu, hwnd: HWND) -> Result<Self> {
+        Self::create(g, hwnd, DXGI_SWAP_EFFECT_DISCARD)
+    }
+    pub fn manager(g: &Gpu, hwnd: HWND) -> Result<Self> {
+        // Only the manager samples its last presented frame on a tab change.
+        Self::create(g, hwnd, DXGI_SWAP_EFFECT_SEQUENTIAL)
+    }
+    fn create(g: &Gpu, hwnd: HWND, effect: DXGI_SWAP_EFFECT) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory2 =
                 g.device.cast::<IDXGIDevice>()?.GetAdapter()?.GetParent()?;
@@ -115,7 +124,7 @@ impl Screen {
                 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: 1,
-                SwapEffect: DXGI_SWAP_EFFECT_DISCARD,
+                SwapEffect: effect,
                 AlphaMode: DXGI_ALPHA_MODE_IGNORE,
                 ..Default::default()
             };
@@ -190,6 +199,24 @@ impl Screen {
     }
     pub fn wake(&mut self) {
         self.retry_at = None;
+    }
+    pub fn snapshot(&self, g: &Gpu) -> Result<Snapshot> {
+        let source = &self.target.as_ref().context("窗口尚未绘制")?.1;
+        unsafe {
+            let bitmap = g.dc.CreateBitmap(
+                source.GetPixelSize(),
+                None,
+                0,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: source.GetPixelFormat(),
+                    dpiX: self.dpi,
+                    dpiY: self.dpi,
+                    ..Default::default()
+                },
+            )?;
+            bitmap.CopyFromBitmap(None, source, None)?;
+            Ok(Snapshot(bitmap))
+        }
     }
     pub fn retry_delay(&self) -> Option<u32> {
         self.retry_at
@@ -434,7 +461,6 @@ pub fn frame_pixels(
 type Label = (String, u16, u16, u16, u8);
 pub struct Backdrop {
     pub dim: f32,
-    pub softness: f32,
     pub glass: bool,
     pub follow: bool,
 }
@@ -457,7 +483,6 @@ pub struct Gpu {
     svgs: HashMap<(String, u32), ID2D1SvgDocument>,
     icons: HashMap<String, String>,
     pub images: HashMap<String, (ID2D1Bitmap1, Instant)>,
-    pub alpha: f32,
     pub fg: u32,
     scene: [f32; 28],
 }
@@ -577,7 +602,6 @@ impl Gpu {
                 svgs: HashMap::new(),
                 images: HashMap::new(),
                 icons: serde_json::from_str(include_str!("../ui/icons.json"))?,
-                alpha: 1.,
                 fg: WHITE,
                 scene: [0.; 28],
             })
@@ -612,12 +636,7 @@ impl Gpu {
         }
     }
     pub fn wallpaper(&mut self, s: &Screen, tex: &Texture, mouse: [f32; 2], style: Backdrop) {
-        let Backdrop {
-            dim,
-            softness,
-            glass,
-            follow,
-        } = style;
+        let Backdrop { dim, glass, follow } = style;
         unsafe {
             let (w, h) = (s.width, s.height);
             let ratio = (w / h) / (tex.w as f32 / tex.h as f32);
@@ -677,7 +696,7 @@ impl Gpu {
             c.VSSetConstantBuffers(0, Some(&buffer));
             c.PSSetConstantBuffers(0, Some(&buffer));
             c.OMSetBlendState(None, None, u32::MAX);
-            self.panel([0., 0., w, h], 0., softness);
+            self.panel([0., 0., w, h], 0., 1.);
             self.ctx.OMSetBlendState(&self.panel_blend, None, u32::MAX);
         }
     }
@@ -702,7 +721,6 @@ impl Gpu {
             mouse,
             Backdrop {
                 dim: 0.,
-                softness: 0.,
                 glass: true,
                 follow,
             },
@@ -749,8 +767,21 @@ impl Gpu {
                 96. * s.size[1] as f32 / s.height,
             );
             self.dc.BeginDraw();
-            self.alpha = 1.;
         }
+    }
+    pub fn blend(&self, frame: &Snapshot, area: Rect, opacity: f32) {
+        self.clip(area);
+        unsafe {
+            self.dc.DrawBitmap(
+                &frame.0,
+                None,
+                opacity,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                None,
+                None,
+            );
+        }
+        self.unclip();
     }
     pub fn end(&self) -> Result<()> {
         unsafe {
@@ -773,14 +804,14 @@ impl Gpu {
     }
     pub fn fill(&self, r: Rect, round: f32, rgb: u32, a: f32) {
         unsafe {
-            self.brush.SetColor(&color(rgb, a * self.alpha));
+            self.brush.SetColor(&color(rgb, a));
             self.dc
                 .FillRoundedRectangle(&rounded(r, round), &self.brush);
         }
     }
     pub fn border(&self, r: Rect, round: f32, rgb: u32, a: f32) {
         unsafe {
-            self.brush.SetColor(&color(rgb, a * self.alpha));
+            self.brush.SetColor(&color(rgb, a));
             self.dc
                 .DrawRoundedRectangle(&rounded(r, round), &self.brush, 1., None);
         }
@@ -843,7 +874,7 @@ impl Gpu {
                 };
                 self.labels.insert(key.clone(), layout);
             }
-            self.brush.SetColor(&color(rgb, a * self.alpha));
+            self.brush.SetColor(&color(rgb, a));
             let rt: &ID2D1RenderTarget = &self.dc;
             rt.DrawTextLayout(
                 Vector2 { X: r[0], Y: r[1] },
@@ -883,21 +914,7 @@ impl Gpu {
                 self.svgs.insert(key.clone(), svg);
             }
             self.dc.SetTransform(&affine(size / 24., x, y));
-            if self.alpha < 0.99 {
-                self.dc.PushLayer(
-                    &D2D1_LAYER_PARAMETERS1 {
-                        contentBounds: rect([0., 0., 24., 24.]),
-                        maskTransform: affine(1., 0., 0.),
-                        opacity: self.alpha,
-                        ..Default::default()
-                    },
-                    None,
-                );
-            }
             self.dc.DrawSvgDocument(&self.svgs[&key]);
-            if self.alpha < 0.99 {
-                self.dc.PopLayer();
-            }
             self.dc.SetTransform(&affine(1., 0., 0.));
         }
     }
@@ -969,7 +986,6 @@ impl Gpu {
             let sz = bitmap.GetSize();
             let k = (r[2] / sz.width).max(r[3] / sz.height);
             self.bitmap_brush.SetBitmap(bitmap);
-            self.bitmap_brush.SetOpacity(self.alpha);
             self.bitmap_brush.SetTransform(&affine(
                 k,
                 r[0] + (r[2] - sz.width * k) * 0.5,

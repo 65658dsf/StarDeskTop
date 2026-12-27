@@ -365,84 +365,7 @@ fn compositor_roundtrip(d: &mut Desk) -> Result<()> {
     d.panel.selection = None;
     d.walls.pop();
     d.panel.toast = None;
-    let model = view::Model {
-        keeping: false,
-        accent: None,
-        autostart: &d.autostart,
-        updates: &d.updates,
-        fetching_defaults: false,
-        scene_preview: None,
-        cfg: &d.cfg,
-        walls: &d.walls,
-        entries: &d.entries,
-        active: None,
-        paused: false,
-        local: false,
-        hidden: false,
-        engine: false,
-        acrylic: d.acrylic,
-        stats: &d.sensor.stats,
-    };
-    let start = Instant::now();
-    d.panel.navigate(1, start);
-    for ms in [0, 38, 64, 80, 117, 180, 221, 260] {
-        d.panel.advance(start + Duration::from_millis(ms));
-        view::draw(&mut d.gpu, &d.main, &mut d.panel, &model, &d.fallback)?;
-        let p = d.gpu.readback(&d.main.texture()?, 0)?;
-        let holes = p
-            .bytes
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .filter(|px| px[3] != 255)
-            .count();
-        ensure!(holes == 0, "{ms}ms: {holes} non-opaque pixels");
-        if ms >= 80 {
-            ensure!(
-                d.panel.page == 1 && !d.panel.hits[&hwnd].iter().any(|hit| hit.name == "search")
-            );
-            // With a flat wallpaper the right half of the header has no
-            // horizontal gradient. Compare the former search area with the
-            // adjacent uncovered background on the same scanlines.
-            let k = p.w as f32 / d.main.width;
-            let [x, y, w, h] = search;
-            let a = ((x + w * 0.5) * k) as usize;
-            let b = ((x + w + 5.) * k) as usize;
-            for row in (y * k) as usize..((y + h) * k) as usize {
-                let line = &p.bytes[row * p.w as usize * 4..];
-                ensure!(
-                    line[a * 4..a * 4 + 3] == line[b * 4..b * 4 + 3],
-                    "search residue at {ms}ms"
-                );
-            }
-        }
-    }
-    println!("8 GPU frames opaque, search area clear after handoff");
-    // The page handoff should not expose a much darker patch of raw wallpaper.
-    // Sample the content region (excluding the header and permanent sidebar).
-    let start = Instant::now();
-    d.panel.navigate(5, start);
-    let mut levels = Vec::new();
-    for ms in [0, 72, 240] {
-        d.panel.advance(start + Duration::from_millis(ms));
-        view::draw(&mut d.gpu, &d.main, &mut d.panel, &model, &d.fallback)?;
-        let p = d.gpu.readback(&d.main.texture()?, 0)?;
-        let mut sum = 0.;
-        let mut count = 0.;
-        for y in (p.h / 5..p.h).step_by(9) {
-            for x in (p.w / 4..p.w).step_by(9) {
-                let i = ((y * p.w + x) * 4) as usize;
-                let c = &p.bytes[i..i + 3];
-                sum += c[0] as f32 * 0.0722 + c[1] as f32 * 0.7152 + c[2] as f32 * 0.2126;
-                count += 1.;
-            }
-        }
-        levels.push(sum / count);
-    }
-    ensure!(
-        (levels[1] - (levels[0] + levels[2]) * 0.5).abs() < 12.,
-        "handoff brightness {levels:?}"
-    );
+    check_page_frames(d, search)?;
     // Losing one widget must not stop the main surface. Then simulate a
     // failed target and verify a fresh target at the same window size.
     unsafe {
@@ -487,6 +410,156 @@ fn compositor_roundtrip(d: &mut Desk) -> Result<()> {
     ensure!(!d.panel.animating() && d.panel.page == 0);
     ensure!(d.panel.hits[&hwnd].iter().any(|hit| hit.name == "search"));
     println!("Target recreation, widget recreation, 4 window restores and 11 rapid switches OK");
+    Ok(())
+}
+
+fn check_page_frames(d: &mut Desk, search: gpu::Rect) -> Result<()> {
+    let hwnd = d.main.hwnd.0 as usize;
+    let model = view::Model {
+        keeping: false,
+        accent: None,
+        autostart: &d.autostart,
+        updates: &d.updates,
+        fetching_defaults: false,
+        scene_preview: None,
+        cfg: &d.cfg,
+        walls: &d.walls,
+        entries: &d.entries,
+        active: None,
+        paused: false,
+        local: false,
+        hidden: false,
+        engine: false,
+        acrylic: d.acrylic,
+        stats: &d.sensor.stats,
+    };
+    let start = Instant::now();
+    d.panel.navigate(1, start);
+    for ms in [0, 38, 64, 80, 117, 180, 221, 260] {
+        d.panel.advance(start + Duration::from_millis(ms));
+        view::draw(&mut d.gpu, &d.main, &mut d.panel, &model, &d.fallback)?;
+        let p = d.gpu.readback(&d.main.texture()?, 0)?;
+        let holes = p
+            .bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[3] != 255)
+            .count();
+        ensure!(holes == 0, "{ms}ms: {holes} non-opaque pixels");
+        let hits = &d.panel.hits[&hwnd];
+        ensure!(hits.iter().any(|hit| hit.name == "nav"));
+        ensure!(
+            hits.iter().any(|hit| hit.name == "widget") == (ms >= 40),
+            "widget hit testing at {ms}ms"
+        );
+        if ms >= 80 {
+            ensure!(
+                d.panel.page == 1 && !d.panel.hits[&hwnd].iter().any(|hit| hit.name == "search")
+            );
+            // With a flat wallpaper the right half of the header has no
+            // horizontal gradient. Compare the former search area with the
+            // adjacent uncovered background on the same scanlines.
+            let k = p.w as f32 / d.main.width;
+            let [x, y, w, h] = search;
+            let a = ((x + w * 0.5) * k) as usize;
+            let b = ((x + w + 5.) * k) as usize;
+            for row in (y * k) as usize..((y + h) * k) as usize {
+                let line = &p.bytes[row * p.w as usize * 4..];
+                ensure!(
+                    line[a * 4..a * 4 + 3] == line[b * 4..b * 4 + 3],
+                    "search residue at {ms}ms"
+                );
+            }
+        }
+    }
+    println!("8 GPU frames opaque, search area clear after handoff");
+    // The page handoff should not expose a much darker patch of raw wallpaper.
+    // Sample the content region (excluding the header and permanent sidebar).
+    let start = Instant::now();
+    d.panel.navigate(5, start);
+    let mut levels = Vec::new();
+    let mut margin = None;
+    for ms in [0, 20, 40, 60, 80, 240] {
+        d.panel.advance(start + Duration::from_millis(ms));
+        view::draw(&mut d.gpu, &d.main, &mut d.panel, &model, &d.fallback)?;
+        let p = d.gpu.readback(&d.main.texture()?, 0)?;
+        // A whole-page average masks the flash in uncovered wallpaper.
+        let pixel = p.bytes.as_chunks::<4>().0[(p.h / 2 * p.w + p.w - 3) as usize];
+        let first = *margin.get_or_insert(pixel);
+        ensure!(
+            pixel
+                .into_iter()
+                .zip(first)
+                .all(|(a, b)| a.abs_diff(b) <= 1),
+            "background changed at {ms}ms: {pixel:?}"
+        );
+        let mut sum = 0.;
+        let mut count = 0.;
+        for y in (p.h / 5..p.h).step_by(9) {
+            for x in (p.w / 4..p.w).step_by(9) {
+                let i = ((y * p.w + x) * 4) as usize;
+                let c = &p.bytes[i..i + 3];
+                sum += c[0] as f32 * 0.0722 + c[1] as f32 * 0.7152 + c[2] as f32 * 0.2126;
+                count += 1.;
+            }
+        }
+        levels.push(sum / count);
+    }
+    ensure!(
+        (levels[2] - (levels[0] + levels[5]) * 0.5).abs() < 2.,
+        "handoff brightness {levels:?}"
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "renders the manager in an isolated profile without changing the desktop"]
+fn manager_transitions() -> Result<()> {
+    let _runtime = Runtime::new()?;
+    let mut d = Desk::new()?;
+    let hwnd = d.main.hwnd.0 as usize;
+    show_in_background(d.main.hwnd)?;
+    pump(&mut d, 350)?;
+    let control = |d: &Desk, name: &str| {
+        d.panel.hits[&hwnd]
+            .iter()
+            .find(|h| h.name == name)
+            .map(|h| h.area)
+    };
+    let search = control(&d, "search").context("missing search")?;
+    let closed = control(&d, "expand").context("missing shelf")?;
+    click(&mut d, "expand", "")?;
+    ensure!(d.panel.animating());
+    pump(&mut d, 300)?;
+    let open = control(&d, "expand").context("missing expanded shelf")?;
+    ensure!(open[1] < closed[1]);
+    click(&mut d, "expand", "")?;
+    pump(&mut d, 300)?;
+    ensure!(control(&d, "expand") == Some(closed));
+    click(&mut d, "filter", "1")?;
+    pump(&mut d, 250)?;
+    ensure!(d.panel.hits[&hwnd]
+        .iter()
+        .any(|h| h.name == "select" && h.id == "ningning-bridal"));
+    ensure!(!d.panel.hits[&hwnd]
+        .iter()
+        .any(|h| h.name == "select" && h.id == "moon"));
+    check_page_frames(&mut d, search)?;
+    click(&mut d, "nav", "2")?;
+    pump(&mut d, 250)?;
+    for filter in ["1", "2", "0"] {
+        click(&mut d, "filter", filter)?;
+        ensure!(d.panel.animating());
+        pump(&mut d, 25)?;
+    }
+    for page in ["1", "2", "5", "3", "0"] {
+        click(&mut d, "nav", page)?;
+        pump(&mut d, 25)?;
+    }
+    pump(&mut d, 300)?;
+    ensure!(!d.panel.animating() && d.panel.page == 0);
+    ensure!(control(&d, "expand") == Some(closed));
     Ok(())
 }
 

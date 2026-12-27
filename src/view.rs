@@ -60,35 +60,45 @@ pub struct Hit {
 pub fn hit_at(hits: &[Hit], point: [f32; 2]) -> Option<&Hit> {
     hits.iter().rev().find(|hit| contains(hit.area, point))
 }
-// The compositor samples this once per frame. Both GPU passes and hit
-// testing use the same page until the outgoing content has finished.
-#[derive(Clone, Copy, Debug)]
-struct PageFrame {
-    opacity: f32,
-    offset: f32,
-    dim: f32,
+fn lerp(from: f32, to: f32, t: f32) -> f32 {
+    from + (to - from) * t
+}
+fn smooth(t: f32) -> f32 {
+    t * t * (3. - 2. * t)
+}
+
+const INDICATOR_TIME: f32 = 0.170;
+const FADE_TIME: f32 = 0.080;
+const SHELF_TIME: f32 = 0.220;
+struct Slide {
+    start: Instant,
+    from: f32,
     progress: f32,
 }
-impl PageFrame {
-    fn settled(page: usize) -> Self {
+impl Slide {
+    fn new(start: Instant, from: f32) -> Self {
         Self {
-            opacity: 1.,
-            offset: 0.,
-            dim: if library(page) { 0. } else { 1. },
-            progress: 1.,
+            start,
+            from,
+            progress: 0.,
         }
     }
+    fn advance(&mut self, now: Instant, seconds: f32) {
+        self.progress = (now.saturating_duration_since(self.start).as_secs_f32() / seconds).min(1.);
+    }
+    fn indicator(&self, to: f32) -> f32 {
+        lerp(self.from, to, 1. - (1. - self.progress).powi(3))
+    }
 }
-struct Navigation {
-    start: Instant,
-    from: PageFrame,
-    target: usize,
-    exiting: bool,
-    shared_library: bool,
-    indicator: f32,
+enum Change {
+    Page(usize),
+    Filter,
 }
-const EXIT: f32 = 0.072;
-const ENTER: f32 = 0.150;
+struct Transition {
+    change: Change,
+    slide: Slide,
+    previous: Option<Snapshot>,
+}
 
 // Use the same geometry for painting and input. The clickable track is
 // wider than its visible line so the thumb is easy to grab at any DPI.
@@ -107,9 +117,10 @@ struct ThumbDrag {
 
 pub struct Ui {
     pub page: usize,
-    navigation: Option<Navigation>,
-    frame: PageFrame,
+    transition: Option<Transition>,
+    viewport: [f32; 3],
     indicator: f32,
+    filter_indicator: f32,
     pub mouse: [f32; 2],
     pub widget_mouse: Option<(HWND, [f32; 2])>,
     pub icon_press: Option<crate::icon_drag::IconPress>,
@@ -117,8 +128,10 @@ pub struct Ui {
     pub file_hover: Option<(HWND, String)>,
     pub query: String,
     pub selection: Option<String>,
-    pub filter: usize,
-    pub expanded: bool,
+    filter: usize,
+    expanded: bool,
+    expansion: f32,
+    expanding: Option<Slide>,
     pub full: bool,
     pub scroll: f32,
     pub goal: f32,
@@ -146,9 +159,10 @@ impl Ui {
     pub fn new() -> Self {
         Self {
             page: 0,
-            navigation: None,
-            frame: PageFrame::settled(0),
+            transition: None,
+            viewport: [0.; 3],
             indicator: 0.,
+            filter_indicator: 0.,
             mouse: [-400.; 2],
             widget_mouse: None,
             icon_press: None,
@@ -158,6 +172,8 @@ impl Ui {
             selection: None,
             filter: 0,
             expanded: false,
+            expansion: 0.,
+            expanding: None,
             full: false,
             scroll: 0.,
             goal: 0.,
@@ -183,15 +199,17 @@ impl Ui {
         }
     }
     pub fn jump(&mut self, page: usize) {
-        self.navigation = None;
-        self.frame = PageFrame::settled(page);
+        self.transition = None;
         self.set_page(page);
     }
     fn set_page(&mut self, page: usize) {
         self.page = page;
         self.filter = 0;
+        self.filter_indicator = 0.;
         self.full = false;
         self.expanded = false;
+        self.expansion = 0.;
+        self.expanding = None;
         self.selection = None;
         self.query.clear();
         self.manual_pause = false;
@@ -201,58 +219,93 @@ impl Ui {
     pub fn navigate(&mut self, page: usize, now: Instant) {
         self.thumb_drag = None;
         self.modal = None;
-        if !self.motion || self.full || (page == self.page && self.navigation.is_none()) {
+        if !self.motion || self.full || (page == self.page && self.transition.is_none()) {
             self.jump(page);
             return;
         }
         if self.target() == page {
             return;
         }
-        // Retarget from what was actually presented. Repeated clicks during
-        // exit must not bring an unseen intermediate page back into view.
-        self.navigation = Some(Navigation {
-            start: now,
-            from: self.frame,
-            target: page,
-            exiting: self.page != page,
-            shared_library: library(self.page)
-                && library(page)
-                && self.navigation.as_ref().is_none_or(|n| n.shared_library),
-            indicator: self.indicator,
+        self.transition = Some(Transition {
+            change: Change::Page(page),
+            slide: Slide::new(now, self.indicator),
+            previous: None,
         });
     }
     pub fn target(&self) -> usize {
-        self.navigation.as_ref().map_or(self.page, |n| n.target)
+        match &self.transition {
+            Some(Transition {
+                change: Change::Page(page),
+                ..
+            }) => *page,
+            _ => self.page,
+        }
     }
-    // Return true only at the handoff if a custom preview needs to be closed.
+    pub fn select_filter(&mut self, filter: usize, now: Instant) {
+        if self.page != self.target() {
+            return;
+        }
+        if filter != self.filter {
+            self.filter = filter;
+            self.transition = self.motion.then(|| Transition {
+                change: Change::Filter,
+                slide: Slide::new(now, self.filter_indicator),
+                previous: None,
+            });
+            if !self.motion {
+                self.filter_indicator = filter as f32;
+            }
+        }
+        self.reset_scroll();
+    }
+    pub fn toggle_shelf(&mut self, now: Instant) {
+        self.set_expanded(!self.expanded, now);
+        self.thumb_drag = None;
+        self.goal = 0.;
+        self.frame_time = now;
+        if !self.motion {
+            self.scroll = 0.;
+        }
+    }
+    pub fn set_expanded(&mut self, expanded: bool, now: Instant) {
+        if self.expanded == expanded {
+            return;
+        }
+        self.expanded = expanded;
+        let to = if expanded { 1. } else { 0. };
+        self.expanding =
+            (self.motion && self.expansion != to).then(|| Slide::new(now, self.expansion));
+        if self.expanding.is_none() {
+            self.expansion = to;
+        }
+    }
+    // Change the live page once, before layout. The outgoing frame stays on
+    // the GPU, so the incoming page never has to fade in from an empty wall.
     pub fn advance(&mut self, now: Instant) -> bool {
-        let Some(n) = &self.navigation else {
-            return false;
-        };
-        let elapsed = now.saturating_duration_since(n.start).as_secs_f32();
-        let exit = if n.exiting { EXIT * n.from.opacity } else { 0. };
-        let target = n.target;
-        let end = PageFrame::settled(target);
-        let t = (elapsed / (exit + ENTER)).min(1.);
-        self.frame.progress = t;
-        self.frame.dim = n.from.dim + (end.dim - n.from.dim) * t * t * (3. - 2. * t);
-        if elapsed < exit {
-            let t = (elapsed / exit).powi(2);
-            self.frame.opacity = n.from.opacity * (1. - t);
-            self.frame.offset = n.from.offset * (1. - t) - 6. * t;
-            return false;
-        }
-        let left = (1. - (elapsed - exit) / ENTER).max(0.).powi(3);
-        self.frame.opacity = 1. - left * if n.exiting { 1. } else { 1. - n.from.opacity };
-        self.frame.offset = left * if n.exiting { 9. } else { n.from.offset };
-        if elapsed >= exit + ENTER {
-            self.frame = end;
-            self.navigation = None;
-        }
+        let target = self.target();
         let changed = self.page != target;
         let close_preview = changed && self.selection.is_some();
         if changed {
             self.set_page(target);
+        }
+        if let Some(t) = &mut self.transition {
+            t.slide.advance(now, INDICATOR_TIME);
+            if matches!(t.change, Change::Filter) {
+                self.filter_indicator = t.slide.indicator(self.filter as f32);
+            }
+            if t.slide.progress >= 1. {
+                self.transition = None;
+            }
+        }
+        if let Some(slide) = &mut self.expanding {
+            slide.advance(now, SHELF_TIME);
+            let t = slide.progress;
+            let to = if self.expanded { 1. } else { 0. };
+            self.expansion = lerp(slide.from, to, smooth(t));
+            if t >= 1. {
+                self.expansion = to;
+                self.expanding = None;
+            }
         }
         close_preview
     }
@@ -326,10 +379,13 @@ impl Ui {
     pub fn release_scrollbar(&mut self) -> bool {
         self.thumb_drag.take().is_some()
     }
+    pub fn transitioning(&self) -> bool {
+        self.transition.is_some() || self.expanding.is_some()
+    }
     pub fn animating(&self) -> bool {
         // A long Present must never let the clock end the animation before
         // we actually submit an opaque, stationary frame of the new page.
-        self.navigation.is_some() || (self.goal - self.scroll).abs() > 0.25
+        self.transitioning() || (self.goal - self.scroll).abs() > 0.25
     }
     pub fn hit(&self, h: HWND, p: [f32; 2]) -> Hit {
         self.hits
@@ -520,7 +576,44 @@ impl<'a> IconFlow<'a> {
     }
 }
 
+struct Shelf {
+    rect: Rect,
+    area: Rect,
+    cols: usize,
+    card_width: f32,
+    step: f32,
+}
+impl Shelf {
+    fn new(x: f32, width: f32, h: f32, margin: f32, header: f32, expansion: f32) -> Self {
+        let compact = if h < 700. {
+            242.
+        } else {
+            (h * 0.34).clamp(259., 322.)
+        };
+        let height = lerp(compact, h - margin - header - 122., expansion);
+        let y = h - margin - height;
+        let area = [x + 21., y + 69., width - 42., height - 82.];
+        let cols = if width < 720. {
+            3
+        } else if width < 1130. {
+            4
+        } else {
+            5
+        };
+        let card_width = (area[2] + 16.) / cols as f32 - 16.;
+        // Interpolate from the original single row, not the growing viewport.
+        let step = lerp(compact - 82. + 10., card_width * 0.6 + 46., expansion);
+        Self {
+            rect: [x, y, width, height],
+            area,
+            cols,
+            card_width,
+            step,
+        }
+    }
+}
 struct Layout<'a> {
+    page: usize,
     w: f32,
     h: f32,
     m: f32,
@@ -529,7 +622,7 @@ struct Layout<'a> {
     side: Rect,
     search: Rect,
     add: Rect,
-    shelf: Rect,
+    shelf: Shelf,
     hero: Rect,
     header: f32,
     icons: IconFlow<'a>,
@@ -546,22 +639,16 @@ impl<'a> Layout<'a> {
         let sw = (w * 0.2).clamp(155., 266.);
         let search = [add[0] - 12. - sw, add[1], sw, 38.];
         let header = margin + 64.;
-        let height = if u.expanded {
-            h - margin - header - 122.
-        } else if h < 700. {
-            242.
-        } else {
-            (h * 0.34).clamp(259., 322.)
-        };
-        let shelf = [x, h - margin - height, wide, height];
+        let shelf = Shelf::new(x, wide, h, margin, header, u.expansion);
         let apply = m.shown(u).is_some_and(|s| Some(s.id.as_str()) != m.active);
         let bw = m.controls(u).len() as f32 * 39. + 10. + if apply { 132. } else { 0. };
         let hero = if u.full {
             [(w - bw) / 2., h - 72., bw, 48.]
         } else {
-            [w - margin - 8. - bw, shelf[1] - 72., bw, 48.]
+            [w - margin - 8. - bw, shelf.rect[1] - 72., bw, 48.]
         };
         Self {
+            page: u.page,
             w,
             h,
             m: margin,
@@ -590,6 +677,50 @@ impl<'a> Layout<'a> {
             + index as f32 * 50.
             + if index >= 3 { 64. } else { 0. }
     }
+    fn apps_area(&self) -> Rect {
+        let y = self.header + 103.;
+        [self.x, y, self.wide, self.h - self.m - y]
+    }
+}
+impl Transition {
+    fn opacity(&self) -> f32 {
+        // Finish blending text before the selection marker finishes sliding.
+        1. - smooth((self.slide.progress * INDICATOR_TIME / FADE_TIME).min(1.))
+    }
+    fn blend(&self, g: &Gpu, l: &Layout, hits: &mut Vec<Hit>) {
+        let Some(frame) = &self.previous else { return };
+        let opacity = self.opacity();
+        match self.change {
+            Change::Page(_) => {
+                // Keep the moving sidebar marker live. Include the margins
+                // around it, so changing wallpaper blur has no visible seam.
+                let [x, y, w, h] = inset(l.side, 10.);
+                for r in [
+                    [0., 0., x, l.h],
+                    [x, 0., w, y],
+                    [x, y + h, w, l.h - y - h],
+                    [x + w, 0., l.w - x - w, l.h],
+                ] {
+                    g.blend(frame, r, opacity);
+                }
+                if opacity > 0.5 {
+                    hits.retain(|h| matches!(h.name, "nav" | "drag" | "min" | "max" | "close"));
+                }
+            }
+            Change::Filter => {
+                let mut area = if library(l.page) {
+                    l.shelf.area
+                } else {
+                    l.apps_area()
+                };
+                area[2] += 14.; // scrollbar
+                g.blend(frame, area, opacity);
+                if opacity > 0.5 {
+                    hits.retain(|h| !contains(area, [h.area[0], h.area[1]]));
+                }
+            }
+        }
+    }
 }
 pub fn draw(g: &mut Gpu, s: &Screen, u: &mut Ui, m: &Model, b: &Background) -> Result<()> {
     let now = Instant::now();
@@ -601,52 +732,63 @@ pub fn draw(g: &mut Gpu, s: &Screen, u: &mut Ui, m: &Model, b: &Background) -> R
         u.scroll = u.goal;
     }
     let l = Layout::new(s, u, m);
-    let frame = u.frame;
     let page = u.page;
-    let target = u.target();
-    let nav = u.navigation.as_ref();
-    let shared_library = nav.is_some_and(|n| n.shared_library);
-    let alpha = if shared_library { 1. } else { frame.opacity };
-    let search = if tools(page) { alpha } else { 0. };
-    let marker = l.nav_y(target);
-    u.indicator = if let Some(n) = nav {
-        marker + (n.indicator - marker) * (1. - frame.progress).powi(3)
-    } else {
-        marker
-    };
+    let viewport = [s.width, s.height, s.dpi];
+    if u.viewport != viewport || u.full || u.modal.is_some() {
+        u.transition = None;
+    }
+    if let Some(t) = &mut u.transition {
+        // Copy once, before overwriting the last complete frame. Retargeting
+        // therefore starts with the exact composite that was on screen.
+        if t.opacity() <= 0. || (matches!(t.change, Change::Filter) && u.expanding.is_some()) {
+            t.previous = None;
+        } else if t.previous.is_none() {
+            t.previous = s.snapshot(g).ok();
+            if t.previous.is_none() {
+                u.transition = None;
+            }
+        }
+    }
+    u.indicator = l.nav_y(page);
+    if let Some(Transition {
+        change: Change::Page(_),
+        slide,
+        ..
+    }) = &u.transition
+    {
+        u.indicator = slide.indicator(u.indicator);
+    }
+    if u.transition.is_none() {
+        u.filter_indicator = u.filter as f32;
+    }
 
     g.wallpaper(
         s,
         &b.tex,
         u.mouse,
         Backdrop {
-            dim: if u.full { -1. } else { frame.dim },
-            // As cards recede, keep the surrounding wallpaper close to the
-            // glass luminance. Shared library surfaces need no compensation.
-            softness: frame.dim * (1. - alpha.powi(4)),
+            dim: if u.full {
+                -1.
+            } else if library(page) {
+                0.
+            } else {
+                1.
+            },
             glass: m.cfg.glass,
             follow: m.cfg.follow,
         },
     );
-    // A library tab change only replaces the contents of the shelf.
-    // Otherwise all the surfaces of the one visible page move together.
-    let mut shelf = l.shelf;
-    let mut hero = l.hero;
-    if !shared_library {
-        shelf[1] += frame.offset;
-        hero[1] += frame.offset;
-    }
     if !u.full {
         g.panel(l.side, 26., 1.);
-        if search > 0. {
-            g.panel(l.search, 19., search);
+        if tools(page) {
+            g.panel(l.search, 19., 1.);
         }
         if library(page) {
-            g.panel(shelf, 26., alpha);
+            g.panel(l.shelf.rect, 26., 1.);
         }
     }
     if library(page) {
-        g.panel(hero, 24., alpha);
+        g.panel(l.hero, 24., 1.);
     } else if m.cfg.glass && !u.full {
         let mut layer = Painter {
             g,
@@ -658,8 +800,7 @@ pub fn draw(g: &mut Gpu, s: &Screen, u: &mut Ui, m: &Model, b: &Background) -> R
             clip: None,
             glass_pass: true,
         };
-        layer.g.alpha = alpha;
-        layer.page(&l, page, frame.offset, shelf, hero);
+        layer.page(&l);
     }
     g.begin(s);
     let mut p = Painter {
@@ -673,13 +814,12 @@ pub fn draw(g: &mut Gpu, s: &Screen, u: &mut Ui, m: &Model, b: &Background) -> R
         glass_pass: false,
     };
     if !p.u.full {
-        p.chrome(&l, search, unsafe { IsZoomed(s.hwnd).as_bool() });
+        p.chrome(&l, unsafe { IsZoomed(s.hwnd).as_bool() });
     }
-    p.active = page == target;
-    p.g.alpha = alpha;
-    p.page(&l, page, frame.offset, shelf, hero);
-    p.active = true;
-    p.g.alpha = 1.;
+    p.page(&l);
+    if let Some(t) = &p.u.transition {
+        t.blend(p.g, &l, &mut p.hits);
+    }
     if let Some((key, id)) = p.u.modal.clone() {
         p.dialog(&l, key, &id);
     }
@@ -716,7 +856,9 @@ pub fn draw(g: &mut Gpu, s: &Screen, u: &mut Ui, m: &Model, b: &Background) -> R
         }
     }
     p.u.hits.insert(s.hwnd.0 as usize, Rc::new(p.hits));
-    p.g.end()
+    p.g.end()?;
+    p.u.viewport = viewport;
+    Ok(())
 }
 
 struct Painter<'a, 'm> {
@@ -865,7 +1007,7 @@ impl Painter<'_, '_> {
     }
     fn card(&mut self, r: Rect) {
         if self.glass_pass {
-            self.g.clipped_panel(r, 21., self.g.alpha, self.clip);
+            self.g.clipped_panel(r, 21., 1., self.clip);
             return;
         }
         if self.m.cfg.glass {
@@ -898,7 +1040,7 @@ impl Painter<'_, '_> {
         );
         self.hit(inset(r, -5.), name, id);
     }
-    fn chrome(&mut self, l: &Layout, bar: f32, max: bool) {
+    fn chrome(&mut self, l: &Layout, max: bool) {
         let m = l.m;
         let x = m + 13.;
         let width = l.side[2] - 26.;
@@ -968,17 +1110,8 @@ impl Painter<'_, '_> {
         }
         self.hit([m, m, l.side[2], 72.], "drag", "");
         self.hit([l.x, 0., l.w - l.x, 64.], "drag", "");
-        self.g.alpha = self.u.frame.opacity;
-        self.label(
-            [l.x + 5., m + self.u.frame.offset * 0.6, 195., 44.],
-            NAV[self.u.page].1,
-            24,
-            1,
-        );
-        self.g.alpha = 1.;
+        self.label([l.x + 5., m, 195., 44.], NAV[self.u.page].1, 24, 1);
         if self.u.page == SETTINGS {
-            self.g.alpha = self.u.frame.opacity;
-            self.active = target == SETTINGS;
             self.pill(
                 l.add,
                 "update",
@@ -990,11 +1123,8 @@ impl Painter<'_, '_> {
                 },
                 self.m.updates.available(),
             );
-            self.active = true;
-            self.g.alpha = 1.;
         }
-        if bar > 0. {
-            self.g.alpha = bar;
+        if tools(l.page) {
             let [x, y, w, h] = l.search;
             self.g.icon("search", x + 14., y + 10., 18., fg);
             let text = if self.u.query.is_empty() {
@@ -1012,15 +1142,12 @@ impl Painter<'_, '_> {
                 self.g
                     .text([x + w - 51., y + 9., 40., 20.], "Ctrl K", 11, 2, fg, 0.78);
             }
-            self.active = self.u.page == target;
             self.hit(l.search, "search", "");
             if self.u.page == 2 {
                 self.pill(l.add, "add", "", "＋  手动添加", true);
             } else {
                 self.pill(l.add, "import", "", "＋  导入壁纸", true);
             }
-            self.active = true;
-            self.g.alpha = 1.;
         }
         for (n, (name, icon)) in [
             ("min", "minus"),
@@ -1038,22 +1165,20 @@ impl Painter<'_, '_> {
             );
         }
     }
-    fn page(&mut self, l: &Layout, page: usize, offset: f32, shelf: Rect, hero: Rect) {
-        if self.g.alpha < 0.01 {
-            return;
-        }
+    fn page(&mut self, l: &Layout) {
+        let page = l.page;
         if library(page) {
-            self.library(l, page, shelf, hero);
+            self.library(l);
             return;
         }
-        let [x, y, w, h] = [l.x, l.header + offset, l.wide, l.h - l.header - l.m];
+        let [x, y, w, h] = [l.x, l.header, l.wide, l.h - l.header - l.m];
         if page == 1 || page == 2 {
             self.card([x, y, w, 62.]);
             if self.glass_pass {
                 if page == 1 {
                     self.widgets([x, y + 78., w, h - 78.]);
                 } else {
-                    self.apps([x, y + 103., w, h - 103.], &l.icons);
+                    self.apps(l.apps_area(), &l.icons);
                 }
                 return;
             }
@@ -1110,30 +1235,14 @@ impl Painter<'_, '_> {
                 let apps = self.m.entries.iter().filter(|e| e.is_app()).count();
                 let total = self.m.entries.len();
                 let fw = ((w - 389.) / 3.).clamp(70., 100.);
-                self.g
-                    .fill([x + 13., y + 11., fw * 3., 40.], 20., DARK, 0.22);
+                self.filter_bar([x + 13., y + 11., fw * 3., 40.], 3, WHITE, 0.22);
                 for (i, (title, amount)) in
                     [("全部", total), ("应用", apps), ("文件", total - apps)]
                         .iter()
                         .enumerate()
                 {
                     let tab = [x + 13. + i as f32 * fw, y + 11., fw, 40.];
-                    let selected = self.u.filter == i;
-                    if selected || contains(tab, self.u.mouse) {
-                        self.g.fill(
-                            inset(tab, 3.),
-                            17.,
-                            WHITE,
-                            if selected { 0.22 } else { 0.09 },
-                        );
-                    }
-                    self.label(
-                        tab,
-                        &format!("{title}  {amount}"),
-                        13,
-                        if selected { 3 } else { 2 },
-                    );
-                    self.hit(tab, "filter", &i.to_string());
+                    self.filter_tab(tab, i, &format!("{title}  {amount}"), 13);
                 }
                 self.pill(
                     [x + w - 348., y + 13., 92., 36.],
@@ -1160,11 +1269,27 @@ impl Painter<'_, '_> {
                     [x + 6., y + 68., w - 12., 28.],
                     "可将多个分组同时放到桌面。拖动图标可调整分组，原文件保留在原位置。",
                 );
-                self.apps([x, y + 103., w, h - 103.], &l.icons);
+                self.apps(l.apps_area(), &l.icons);
             }
         } else {
             self.settings([x, y, w, h]);
         }
+    }
+    fn filter_bar(&mut self, r: Rect, count: usize, color: u32, alpha: f32) {
+        let [x, y, w, h] = r;
+        let width = w / count as f32;
+        self.g.fill(r, h / 2., DARK, 0.21);
+        let marker = [x + width * self.u.filter_indicator, y, width, h];
+        self.g.fill(inset(marker, 3.), h / 2. - 3., color, alpha);
+    }
+    fn filter_tab(&mut self, tab: Rect, i: usize, title: &str, size: u16) {
+        let selected = self.u.filter == i;
+        if !selected && contains(tab, self.u.mouse) {
+            self.g
+                .fill(inset(tab, 3.), tab[3] / 2. - 3., self.g.fg, 0.09);
+        }
+        self.label(tab, title, size, if selected { 3 } else { 2 });
+        self.hit(tab, "filter", &i.to_string());
     }
     fn scroll_limit(&mut self, v: f32) -> f32 {
         let limit = v.max(0.);
@@ -1210,7 +1335,8 @@ impl Painter<'_, '_> {
         );
         self.hit(track, "scrollbar", if dialog { "dialog" } else { "" });
     }
-    fn library(&mut self, _l: &Layout, page: usize, shelf: Rect, hero: Rect) {
+    fn library(&mut self, l: &Layout) {
+        let hero = l.hero;
         let wall = self.m.shown(self.u);
         let id = wall.map_or("", |w| &w.id);
         let active = Some(id) == self.m.active;
@@ -1237,7 +1363,7 @@ impl Painter<'_, '_> {
         if self.u.full {
             return;
         }
-        let [x, y, w, _] = shelf;
+        let [x, y, w, _] = l.shelf.rect;
         let paused = if active {
             self.m.paused
         } else {
@@ -1290,12 +1416,10 @@ impl Painter<'_, '_> {
             .text([x + 9., y - 71., tw, 55.], title, size, 1, DARK, 0.56);
         self.g
             .text([x + 8., y - 73., tw, 55.], title, size, 1, WHITE, 1.);
-        let shared = self.u.navigation.as_ref().is_some_and(|n| n.shared_library);
-        self.g.alpha = self.u.frame.opacity;
-        self.shelf_content(page, shelf, if shared { self.u.frame.offset } else { 0. });
+        self.shelf_content(l.page, &l.shelf);
     }
-    fn shelf_content(&mut self, page: usize, shelf: Rect, dx: f32) {
-        let [x, y, w, h] = shelf;
+    fn shelf_content(&mut self, page: usize, shelf: &Shelf) {
+        let [x, y, w, _] = shelf.rect;
         let fg = self.g.fg;
         let id = self.m.shown(self.u).map_or("", |wall| &wall.id);
         let query = self.u.query.to_lowercase();
@@ -1336,19 +1460,14 @@ impl Painter<'_, '_> {
         let filters = if page == 0 { 4 } else { 3 };
         let fw = if w < 730. { 59. } else { 65. };
         let fx = x + w - 116. - fw * filters as f32;
-        self.g
-            .fill([fx, y + 16., fw * filters as f32, 34.], 17., DARK, 0.2);
+        self.filter_bar([fx, y + 16., fw * filters as f32, 34.], filters, fg, 0.19);
         for (idx, text) in ["全部", "动态", "静态", "本地导入"]
             .iter()
             .take(filters)
             .enumerate()
         {
             let r = [fx + fw * idx as f32, y + 16., fw, 34.];
-            if idx == self.u.filter || contains(r, self.u.mouse) {
-                self.g.fill(inset(r, 3.), 14., fg, 0.19);
-            }
-            self.label(r, text, 12, if idx == self.u.filter { 3 } else { 2 });
-            self.hit(r, "filter", &idx.to_string());
+            self.filter_tab(r, idx, text, 12);
         }
         self.g.fill([x + w - 101., y + 22., 1., 22.], 0., fg, 0.18);
         self.button(
@@ -1367,20 +1486,13 @@ impl Painter<'_, '_> {
             "",
             "refresh-cw",
         );
-        let area = [x + 21., y + 69., w - 42., h - 82.];
-        let cols = if w < 720. {
-            3
-        } else if w < 1130. {
-            4
-        } else {
-            5
-        };
-        let cw = (area[2] + 16.) / cols as f32 - 16.;
-        let step = if self.u.expanded {
-            cw * 0.6 + 46.
-        } else {
-            area[3] + 10.
-        };
+        let Shelf {
+            area,
+            cols,
+            card_width: cw,
+            step,
+            ..
+        } = *shelf;
         let rows = walls.len().div_ceil(cols);
         let scroll = self.scroll_limit(rows as f32 * step - area[3] - 10.);
         self.clip(area);
@@ -1417,7 +1529,7 @@ impl Painter<'_, '_> {
             );
         }
         for (idx, v) in walls.into_iter().enumerate() {
-            let xx = area[0] + dx + (idx % cols) as f32 * (cw + 16.);
+            let xx = area[0] + (idx % cols) as f32 * (cw + 16.);
             let yy = area[1] + (idx / cols) as f32 * step - scroll;
             if yy + step < area[1] || yy > area[1] + area[3] {
                 continue;
@@ -2869,20 +2981,17 @@ mod navigation_tests {
         u.query = "moon".into();
         u.selection = Some("moon".into());
         u.navigate(1, start);
-        assert!(!u.advance(at(55)));
+        assert_eq!(u.target(), 1);
         assert_eq!(u.page, 0);
         assert_eq!(u.query, "moon");
-        assert!((0.0..1.0).contains(&u.frame.opacity));
-        assert!(u.advance(at(73)));
+        assert!(u.advance(start));
         assert_eq!(u.page, 1);
-        assert!(u.frame.opacity < 0.03);
         assert!(u.query.is_empty());
-        assert!(!u.advance(at(220)));
+        assert!(!u.advance(at(155)));
         assert!(u.animating());
         // A slow present may take longer than the remaining animation.
         assert!(!u.advance(at(350)));
         assert!(!u.animating());
-        assert_eq!((u.frame.opacity, u.frame.offset, u.frame.dim), (1., 0., 1.));
     }
 
     #[test]
@@ -2890,23 +2999,24 @@ mod navigation_tests {
         let mut u = Ui::new();
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
+        u.indicator = 114.;
         u.navigate(1, start);
         u.advance(at(45));
-        let before = u.frame;
+        let before = u.transition.as_ref().unwrap().slide.indicator(164.);
+        assert!(before > 114. && before < 164.);
+        u.indicator = before;
         u.navigate(2, at(45));
         u.advance(at(45));
-        assert_eq!(u.page, 0);
-        assert_eq!(before.opacity, u.frame.opacity);
-        assert_eq!(before.offset, u.frame.offset);
+        assert_eq!(u.page, 2);
+        assert_eq!(before, u.transition.as_ref().unwrap().slide.indicator(214.));
         u.navigate(0, at(55));
-        u.advance(at(210));
+        u.advance(at(230));
         assert_eq!(u.page, 0);
-        assert_eq!(u.frame.opacity, 1.);
         assert!(!u.animating());
-        u.navigate(3, at(220));
+        u.navigate(3, at(240));
         u.advance(at(330));
         assert_eq!(u.page, 3);
-        assert!(u.navigation.as_ref().unwrap().shared_library);
+        assert!(u.animating());
         u.navigate(5, at(330));
         u.advance(at(600));
         assert_eq!(u.page, 5);
@@ -2914,6 +3024,63 @@ mod navigation_tests {
         u.motion = false;
         u.navigate(4, at(620));
         assert_eq!(u.page, 4);
+        assert!(!u.animating());
+    }
+
+    #[test]
+    fn shelf_reverses_without_a_jump_and_keeps_the_bottom_fixed() {
+        let mut u = Ui::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let layout = |v| Shelf::new(246., 974., 802., 20., 84., v);
+        let closed = layout(0.);
+        let open = layout(1.);
+        assert_eq!(closed.step, closed.area[3] + 10.);
+        assert_eq!(open.rect[1], 206.);
+        u.toggle_shelf(at(0));
+        u.advance(at(110));
+        let middle = layout(u.expansion);
+        assert!((open.rect[1]..closed.rect[1]).contains(&middle.rect[1]));
+        assert_eq!(middle.rect[1] + middle.rect[3], 782.);
+        assert!((middle.step - (open.step + closed.step) * 0.5).abs() < 0.01);
+        u.toggle_shelf(at(110));
+        u.advance(at(110));
+        assert_eq!(layout(u.expansion).rect, middle.rect);
+        u.advance(at(350));
+        assert_eq!(u.expansion, 0.);
+        assert!(!u.animating());
+    }
+
+    #[test]
+    fn filters_retarget_and_page_changes_reset_local_motion() {
+        let mut u = Ui::new();
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        u.jump(2);
+        u.scroll = 120.;
+        u.select_filter(2, start);
+        u.advance(at(60));
+        let before = u.filter_indicator;
+        assert!(before > 0. && before < 2.);
+        assert_eq!(u.scroll, 0.);
+        u.select_filter(1, at(60));
+        u.advance(at(60));
+        assert_eq!(before, u.filter_indicator);
+        u.advance(at(240));
+        assert_eq!(u.filter_indicator, 1.);
+        u.select_filter(1, at(241));
+        assert!(!u.animating());
+        u.jump(0);
+        u.toggle_shelf(at(250));
+        u.advance(at(350));
+        u.navigate(3, at(350));
+        u.advance(at(550));
+        assert_eq!((u.filter_indicator, u.expansion), (0., 0.));
+        assert!(!u.animating());
+        u.motion = false;
+        u.select_filter(2, at(600));
+        u.toggle_shelf(at(600));
+        assert_eq!((u.filter_indicator, u.expansion), (2., 1.));
         assert!(!u.animating());
     }
 }

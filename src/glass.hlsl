@@ -36,16 +36,7 @@ float4 glass(Pixel p) : SV_Target {
   float3 ink=lerp(float3(.034,.045,.10),float3(.93,.95,1),tone.w);
   float3 base=lerp(image,ink,lerp(shade,.57,dim));
   float r=fx.x;
-  if(r==0) {
-    // On the full-screen pass fx.y softens the uncovered background
-    // during the page handoff. Keep the window itself fully opaque.
-    if(fx.y>0) {
-      float3 frosted=lerp(lerp(image,ink,.54+.05*tone.w),tone.rgb,.10)+.080;
-      float3 plain=lerp(lerp(base,lerp(float3(.14,.16,.27),1,tone.w),.48),1,.085);
-      base=lerp(base,lerp(plain,frosted,fx.w),fx.y*smoothstep(.035,.20,u.y));
-    }
-    return float4(base,1);
-  }
+  if(r==0) return float4(base,1);
   float2 local=p.at-box.xy-.5*box.zw;
   float2 q=abs(local)-.5*box.zw+r;
   float d=length(max(q,0))+min(max(q.x,q.y),0)-r;
