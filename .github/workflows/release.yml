@@ -101,6 +101,16 @@ jobs:
             dist/StarDesk-*-macos-*.pkg
 
   publish:
+    name: Notify CNB
+    needs: publish-github
+    if: github.repository == '65658dsf/StarDeskTop' && github.event_name == 'push'
+    uses: ./.github/workflows/sync-cnb.yml
+    with:
+      tag: ${{ github.ref_name }}
+    secrets:
+      CNB_RELEASE_TRIGGER_TOKEN: ${{ secrets.CNB_RELEASE_TRIGGER_TOKEN }}
+
+  publish-github:
     name: Verify all packages and prepare release
     needs: [windows, macos]
     runs-on: ubuntu-latest
@@ -131,7 +141,7 @@ jobs:
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest --title "StarDesk $version 正式版" "${options[@]}"
 
   mirror:
-    name: Sync latest stable release to OpenList
+    name: Verify public CNB and GitHub mirrors
     needs: publish
     if: >-
       !cancelled() && github.repository == '65658dsf/StarDeskTop' &&
@@ -140,35 +150,16 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 55
     steps:
-      - name: Check mirror configuration
-        id: config
-        env:
-          CONFIGURED: ${{ (secrets.OPENLIST_USERNAME != '' && secrets.OPENLIST_PASSWORD != '') || secrets.OPENLIST_TOKEN != '' }}
-        shell: pwsh
-        run: |
-          if ($env:CONFIGURED -eq 'true') {
-            'enabled=true' >> $env:GITHUB_OUTPUT
-          } else {
-            '::notice::OpenList credentials are missing. Configure Actions secrets, then use Run workflow on main to sync the latest release.'
-            'OpenList 未配置，已跳过同步。添加发布账号后，在 main 分支手动运行 Release 即可补传。' >> $env:GITHUB_STEP_SUMMARY
-          }
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        if: steps.config.outputs.enabled == 'true'
         with:
           persist-credentials: false
           sparse-checkout: scripts
       - name: Download published release assets
-        if: steps.config.outputs.enabled == 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
           gh release download -D dist -p latest.json -p SHA256SUMS.txt -p 'StarDesk-*-windows-x64.zip' -p 'StarDesk-*-windows-x64-setup.exe' -p 'StarDesk-*-macos-universal.zip' -p 'StarDesk-*-macos-*.pkg'
-      - name: Upload and verify OpenList files
-        if: steps.config.outputs.enabled == 'true'
-        env:
-          OPENLIST_USERNAME: ${{ secrets.OPENLIST_USERNAME }}
-          OPENLIST_PASSWORD: ${{ secrets.OPENLIST_PASSWORD }}
-          OPENLIST_TOKEN: ${{ secrets.OPENLIST_TOKEN }}
+      - name: Check public release directories and SHA-256 hashes
         shell: pwsh
         run: ./scripts/mirror.ps1
