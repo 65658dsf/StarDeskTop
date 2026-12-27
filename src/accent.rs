@@ -354,12 +354,15 @@ impl Accent {
         }
         Ok(())
     }
-}
-impl Drop for Accent {
-    fn drop(&mut self) {
+    pub fn begin_shutdown(&mut self) {
         if self.saved.is_some() {
             let _ = self.restore();
         }
+    }
+}
+impl Drop for Accent {
+    fn drop(&mut self) {
+        self.begin_shutdown();
         if let Some((tx, worker)) = self.notifications.take() {
             drop(tx);
             let _ = worker.join();
@@ -378,6 +381,67 @@ pub fn cleanup_test_key() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    #[ignore = "uses two hidden windows and a private notification, never broadcasts"]
+    fn shutdown_unhooks_windows_before_waiting() -> Result<()> {
+        use std::{sync::mpsc, time::Instant};
+        let _runtime = crate::Runtime::new()?;
+        let mut desk = crate::Desk::new()?;
+        let widget = unsafe {
+            CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                240,
+                160,
+                None,
+                None,
+                None,
+                None,
+            )?
+        };
+        desk.widgets
+            .insert("test".into(), crate::Screen::new(&desk.gpu, widget)?);
+        let ids = [desk.main.hwnd.0 as usize, widget.0 as usize];
+        let (tx, rx) = mpsc::channel();
+        let (report, result) = mpsc::channel();
+        desk.accent.notifications = Some((
+            tx,
+            std::thread::spawn(move || {
+                while rx.recv().is_ok() {}
+                let now = Instant::now();
+                let alive = ids.map(|id| unsafe {
+                    let window = HWND(id as _);
+                    if !IsWindow(Some(window)).as_bool() {
+                        return false;
+                    }
+                    let _ = SendMessageTimeoutW(
+                        window,
+                        WM_NULL,
+                        WPARAM(0),
+                        LPARAM(0),
+                        SMTO_ABORTIFHUNG | SMTO_BLOCK,
+                        100,
+                        None,
+                    );
+                    true
+                });
+                report.send((alive, now.elapsed())).unwrap();
+            }),
+        ));
+        let start = Instant::now();
+        drop(desk);
+        let (alive, wait) = result.recv()?;
+        println!(
+            "windows still attached {alive:?}, notification wait {wait:?}, shutdown {:?}",
+            start.elapsed()
+        );
+        assert_eq!(alive, [false; 2]);
+        Ok(())
+    }
     #[test]
     fn palette_encoding_and_low_contrast() {
         let result = scheme([0x30, 0x72, 0xab], Values::default());

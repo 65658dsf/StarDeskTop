@@ -38,6 +38,15 @@ pub fn group_height(count: usize) -> i32 {
 
 #[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+pub enum ExitBehavior {
+    #[default]
+    Ask,
+    Stop,
+    Keep,
+}
+
+#[derive(Default, Debug, Copy, Clone, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum IconMode {
     #[default]
     Auto,
@@ -122,6 +131,7 @@ pub struct Config {
     pub note: String,
     pub locked: bool,
     pub tray: bool,
+    pub exit_behavior: ExitBehavior,
     // Only the preferred privilege level lives in settings. Windows owns the
     // actual switch, so copying a profile can never enable a logon task.
     pub startup_level: StartupLevel,
@@ -157,6 +167,7 @@ impl Default for Config {
             note: String::new(),
             locked: false,
             tray: true,
+            exit_behavior: ExitBehavior::Ask,
             startup_level: StartupLevel::default(),
             auto_update_check: true,
             auto_install_updates: true,

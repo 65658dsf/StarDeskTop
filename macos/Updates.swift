@@ -21,6 +21,7 @@ final class Updates: ObservableObject {
     @Published var message = "当前版本 " + Updates.version
     @Published var available = false
     @Published var busy = false
+    private(set) var restarting = false
     var canRestart: () -> Bool = { true }
     private var release: Release?
     private var routes = [Bool]()
@@ -260,6 +261,7 @@ final class Updates: ObservableObject {
                 throw error
             }
             try? FileManager.default.removeItem(at: next.deletingLastPathComponent())
+            restarting = true
             NSApp.terminate(nil)
         } catch {
             message = "自动安装失败，请检查目录权限和磁盘空间，或手动下载。"

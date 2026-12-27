@@ -4,6 +4,7 @@ mod audio;
 #[allow(dead_code)]
 mod config;
 mod desktop_video;
+mod engine_control;
 mod memory;
 #[allow(dead_code)]
 mod mpkg;
@@ -136,7 +137,17 @@ fn open_file(path: &Path) -> Result<File> {
         std::thread::sleep(Duration::from_millis(12));
     }
 }
+struct Layer(HWND);
+impl Drop for Layer {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
 fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> Result<()> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || engine_control::listen(Box::new(io::stdin().lock()), tx));
     let mut file = (!direct).then(|| open_file(path)).transpose()?;
     let mut video = if direct {
         Some(desktop_video::Video::open(
@@ -146,25 +157,15 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
         None
     };
     native::register()?;
-    let mut window = native::layer("player", &config::Config::default(), None)?;
     let mut image = Image::new()?;
+    let mut audio: Option<audio::Audio> = None;
+    // Drop the Explorer child before decoder teardown, including error exits.
+    let mut layer = Layer(native::layer("player", &config::Config::default(), None)?);
     let mut shown = false;
-    let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || {
-        let mut byte = [0u8; 1];
-        let mut input = io::stdin().lock();
-        while input.read_exact(&mut byte).is_ok() {
-            if tx.send(byte[0]).is_err() {
-                break;
-            }
-        }
-        let _ = tx.send(b'q');
-    });
     let mut start = Instant::now();
     let mut paused = None;
     let mut still = false;
     let mut next = None;
-    let mut audio: Option<audio::Audio> = None;
     let mut tried = false;
     let mut sound_ready = false;
     let mut msg = MSG::default();
@@ -177,14 +178,14 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if !IsWindow(Some(window)).as_bool() {
-                window = native::layer("player", &config::Config::default(), None)?;
+            if !IsWindow(Some(layer.0)).as_bool() {
+                layer.0 = native::layer("player", &config::Config::default(), None)?;
                 if shown {
-                    let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                    let _ = ShowWindow(layer.0, SW_SHOWNOACTIVATE);
                     if let Some(v) = &mut video {
-                        v.draw(window)?
+                        v.draw(layer.0)?
                     } else {
-                        image.draw(window)?
+                        image.draw(layer.0)?
                     }
                 }
             }
@@ -192,9 +193,9 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
         while let Some((_, v)) = native::next() {
             if v["cmd"] == "paint" && shown {
                 if let Some(v) = &mut video {
-                    v.draw(window)?
+                    v.draw(layer.0)?
                 } else {
-                    image.draw(window)?
+                    image.draw(layer.0)?
                 }
             }
             if v["cmd"] == "close" {
@@ -222,12 +223,12 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                     video::Update::Frame(time) => {
                         if !shown {
                             unsafe {
-                                let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                                let _ = ShowWindow(layer.0, SW_SHOWNOACTIVATE);
                             }
                             shown = true;
                             start = Instant::now() - time;
                         }
-                        v.draw(window)?;
+                        v.draw(layer.0)?;
                         sleep = Duration::ZERO;
                     }
                     video::Update::Wait(delay) => sleep = sleep.min(delay),
@@ -272,12 +273,12 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                             image.decode()?;
                             if !shown {
                                 unsafe {
-                                    let _ = ShowWindow(window, SW_SHOWNOACTIVATE);
+                                    let _ = ShowWindow(layer.0, SW_SHOWNOACTIVATE);
                                 }
                                 shown = true;
                                 start = Instant::now();
                             }
-                            image.draw(window)?;
+                            image.draw(layer.0)?;
                         }
                         next = None;
                         sleep = Duration::ZERO;
@@ -314,13 +315,13 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
             _ => {}
         }
     }
+    drop(layer);
     drop(audio);
     drop(video);
     unsafe {
         if sound_ready {
             let _ = MFShutdown();
         }
-        let _ = DestroyWindow(window);
     }
     Ok(())
 }

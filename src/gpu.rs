@@ -77,13 +77,20 @@ pub struct Screen {
 }
 impl Drop for Screen {
     fn drop(&mut self) {
-        self.drops.take();
-        unsafe {
-            let _ = DestroyWindow(self.hwnd);
-        }
+        self.close_window();
     }
 }
 impl Screen {
+    // Unlink all Explorer children before waiting on COM or GPU resources.
+    pub fn close_window(&mut self) {
+        self.drops.take();
+        let hwnd = std::mem::take(&mut self.hwnd);
+        if !hwnd.0.is_null() {
+            unsafe {
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
     pub fn new(g: &Gpu, hwnd: HWND) -> Result<Self> {
         unsafe {
             let factory: IDXGIFactory2 =

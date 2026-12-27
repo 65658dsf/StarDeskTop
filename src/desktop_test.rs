@@ -1633,6 +1633,148 @@ fn status_roundtrip(d: &mut Desk) -> Result<()> {
 }
 
 #[test]
+fn exit_behavior_migrates_and_roundtrips() -> Result<()> {
+    let mut cfg: Config = serde_json::from_str(r#"{"tray":false}"#)?;
+    ensure!(!cfg.tray && cfg.exit_behavior == ExitBehavior::Ask);
+    for behavior in [ExitBehavior::Ask, ExitBehavior::Stop, ExitBehavior::Keep] {
+        cfg.exit_behavior = behavior;
+        let saved: Config = serde_json::from_slice(&serde_json::to_vec(&cfg)?)?;
+        ensure!(saved.exit_behavior == behavior && !saved.tray);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "opens an isolated manager and exercises the standalone video process"]
+fn exit_ui_roundtrip() -> Result<()> {
+    use windows::Win32::System::Threading::*;
+    let _runtime = Runtime::new()?;
+    let mut d = Desk::new()?;
+    let h = d.main.hwnd;
+    let quit = |d: &mut Desk| d.handle(h, serde_json::json!({"cmd":"quit"}));
+    ensure!(!quit(&mut d)? && d.panel.modal.is_none());
+    println!("isolated exit test {}", d.data.display());
+    let wall = d
+        .walls
+        .iter()
+        .find(|w| w.id == "ningning-bridal")
+        .context("内置视频缺失")?
+        .clone();
+    show_in_background(h)?;
+    d.apply(&wall.id)?;
+    pump(&mut d, 1150)?;
+    let player = d.player.as_ref().context("播放失败")?;
+    let pid = player.id();
+    ensure!(player.direct && bytes_read(pid)? > 100_000);
+    engine_memory(player)?;
+    // Closing to tray must not ask. Cancelling a tray quit restores that state.
+    d.in_tray = true;
+    ensure!(d.handle(h, serde_json::json!({"cmd":"close"}))?);
+    ensure!(!unsafe { IsWindowVisible(h).as_bool() } && d.panel.modal.is_none());
+    ensure!(quit(&mut d)?);
+    pump(&mut d, 150)?;
+    click(&mut d, "dismiss", "")?;
+    ensure!(!unsafe { IsWindowVisible(h).as_bool() } && d.panel.modal.is_none());
+    d.in_tray = false;
+    show_in_background(h)?;
+    pump(&mut d, 180)?;
+    click(&mut d, "nav", "5")?;
+    pump(&mut d, 450)?;
+    d.panel.scroll = d.panel.limit;
+    d.panel.goal = d.panel.limit;
+    snapshot(&mut d, "exit-settings.png")?;
+    for (id, expected) in [
+        ("keep", ExitBehavior::Keep),
+        ("stop", ExitBehavior::Stop),
+        ("ask", ExitBehavior::Ask),
+    ] {
+        click(&mut d, "exitBehavior", id)?;
+        ensure!(Config::read(&d.data)?.exit_behavior == expected);
+    }
+    click(&mut d, "quit", "")?;
+    pump(&mut d, 160)?;
+    click(&mut d, "exitRemember", "")?;
+    snapshot(&mut d, "exit-dialog.png")?;
+    click(&mut d, "dismiss", "")?;
+    ensure!(Config::read(&d.data)?.exit_behavior == ExitBehavior::Ask);
+    pump(&mut d, 100)?;
+    // No tray, so the title-bar close should prompt as well.
+    ensure!(d.handle(h, serde_json::json!({"cmd":"close"}))?);
+    pump(&mut d, 120)?;
+    click(&mut d, "exitRemember", "")?;
+    click(&mut d, "exitChoice", "keep")?;
+    for attempt in 0..2 {
+        if attempt == 1 {
+            ensure!(quit(&mut d)? && d.panel.modal.is_none());
+        }
+        let start = Instant::now();
+        while d.pump()? {
+            ensure!(
+                start.elapsed() < Duration::from_secs(4),
+                "handoff failed {:?}",
+                d.panel.toast
+            );
+            std::thread::sleep(Duration::from_millis(4));
+        }
+        println!("handoff #{} {:?}", attempt + 1, start.elapsed());
+        d.panel.modal = None;
+        d.player = None;
+        let before = bytes_read(pid)?;
+        std::thread::sleep(Duration::from_millis(850));
+        let delta = bytes_read(pid)? - before;
+        println!("unmanaged engine {pid} read {delta} bytes");
+        ensure!(Config::read(&d.data)?.exit_behavior == ExitBehavior::Keep);
+        d.play_local(&wall)?;
+        ensure!(d.player.as_ref().unwrap().id() == pid);
+        ensure!(!d.data.join("playback/retained.json").exists());
+        pump(&mut d, 100)?;
+        d.action(
+            h,
+            Hit {
+                name: "pause",
+                ..Default::default()
+            },
+        )?;
+        ensure!(d.paused);
+        d.action(
+            h,
+            Hit {
+                name: "pause",
+                ..Default::default()
+            },
+        )?;
+        ensure!(!d.paused);
+    }
+    engine_memory(d.player.as_ref().unwrap())?;
+    memory();
+    d.set_exit_behavior(ExitBehavior::Ask)?;
+    ensure!(quit(&mut d)?);
+    pump(&mut d, 90)?;
+    click(&mut d, "exitRemember", "")?;
+    ensure!(!d.action(
+        h,
+        Hit {
+            name: "exitChoice",
+            id: "stop".into(),
+            ..Default::default()
+        }
+    )?);
+    ensure!(Config::read(&d.data)?.exit_behavior == ExitBehavior::Stop);
+    d.panel.modal = None;
+    ensure!(!quit(&mut d)? && d.panel.modal.is_none());
+    let process = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid)? };
+    let start = Instant::now();
+    drop(d);
+    let ended = unsafe { WaitForSingleObject(process, 0) };
+    unsafe {
+        CloseHandle(process)?;
+    }
+    ensure!(ended == WAIT_OBJECT_0);
+    println!("manager and engine exited in {:?}", start.elapsed());
+    Ok(())
+}
+
+#[test]
 #[ignore = "opens the software update dialog in an isolated test profile"]
 fn update_ui_roundtrip() -> Result<()> {
     use config::UpdateSource;

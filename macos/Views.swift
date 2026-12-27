@@ -234,6 +234,7 @@ struct SettingsView: View {
     @ObservedObject var updates: Updates
     @AppStorage("automaticUpdates") var automatic = true
     @AppStorage("autoInstallUpdates") var autoInstall = true
+    @AppStorage("exitBehavior") var exitBehavior = ExitBehavior.ask
     @AppStorage("downloadSource") var source = "自动"
     var body: some View {
         ScrollView {
@@ -241,6 +242,9 @@ struct SettingsView: View {
                 Text("壁纸与桌面").font(.title2.bold())
                 Toggle("登录时打开 StarDesk", isOn: Binding(get: { desk.login }, set: desk.setLogin))
                 Toggle("桌面壁纸静音", isOn: $desk.muted)
+                Picker("退出时的壁纸引擎", selection: $exitBehavior) {
+                    ForEach(ExitBehavior.allCases, id: \.self) { Text($0.title).tag($0) }
+                }.pickerStyle(.segmented).frame(maxWidth: 460)
                 HStack {
                     Button("恢复原桌面", action: desk.restore)
                     Button("隐藏所有组件") { for key in Array(desk.visible) { desk.toggle(key) } }

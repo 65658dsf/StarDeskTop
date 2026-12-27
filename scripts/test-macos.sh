@@ -17,6 +17,9 @@ if [[ "$(uname -m)" = arm64 ]] && arch -x86_64 /usr/bin/true 2>/dev/null; then
 fi
 python3 - <<'PY'
 from pathlib import Path
+import os
+import errno
+import uuid
 import subprocess
 import time
 
@@ -32,7 +35,35 @@ for asset in ['videos/ningning-bridal.mp4', 'images/moon.png']:
                 player.stdin.flush()
                 time.sleep(0.5)
             assert player.poll() is None
-            player.stdin.close()
+            # Detach the same child twice, then verify EOF still cleans up
+            # an attached session. The GUI is never restarted by this test.
+            writer = player.stdin
+            for command in [b'pause\n', b'play\n']:
+                key = str(uuid.uuid4()).upper()
+                fifo = Path(os.environ['TMPDIR'], 'StarDesk-' + key)
+                os.mkfifo(fifo, 0o600)
+                try:
+                    writer.write(('keep ' + key + '\n').encode())
+                    writer.close()
+                    time.sleep(0.5)
+                    deadline = time.monotonic() + 8
+                    while True:
+                        assert player.poll() is None
+                        try:
+                            fd = os.open(fifo, os.O_WRONLY | os.O_NONBLOCK)
+                            break
+                        except OSError as e:
+                            if e.errno != errno.ENXIO or time.monotonic() > deadline:
+                                raise
+                            time.sleep(0.05)
+                    writer = os.fdopen(fd, 'wb')
+                    writer.write(command)
+                    writer.flush()
+                    time.sleep(0.3)
+                    assert player.poll() is None
+                finally:
+                    fifo.unlink(missing_ok=True)
+            writer.close()
             assert player.wait(timeout=15) == 0
         finally:
             if player.poll() is None:

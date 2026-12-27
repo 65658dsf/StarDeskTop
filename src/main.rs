@@ -7,6 +7,8 @@ mod dashboard;
 mod desktop_icons;
 #[cfg(test)]
 mod desktop_test;
+#[allow(dead_code)]
+mod engine_control;
 mod file_drop;
 mod gif_canvas;
 mod gpu;
@@ -27,7 +29,7 @@ mod video;
 mod view;
 mod wallpaper;
 use anyhow::{bail, ensure, Context, Result};
-use config::{group_key, group_name, Config, GROUP_PAGE, WIDGETS};
+use config::{group_key, group_name, Config, ExitBehavior, GROUP_PAGE, WIDGETS};
 use gpu::{Gpu, Screen};
 use media::Background;
 use serde_json::Value;
@@ -100,7 +102,6 @@ struct Desk {
     cfg: Config,
     autostart: autostart::Controller,
     updates: update::Controller,
-    accent: accent::Accent,
     engine: Engine,
     starting: Option<wallpaper::Startup>,
     shell_menu: Option<shell_menu::Pending>,
@@ -125,6 +126,7 @@ struct Desk {
     paused: bool,
     hidden: bool,
     in_tray: bool,
+    exit_from_tray: bool,
     acrylic: bool,
     visible: bool,
     dirty: bool,
@@ -137,14 +139,29 @@ struct Desk {
     icons: Option<mpsc::Receiver<Vec<apps::Entry>>>,
     thumbs: Thumbnails,
     last_clock: Instant,
+    // Join the theme notification thread last, after our windows are gone.
+    accent: accent::Accent,
 }
 impl Drop for Desk {
     fn drop(&mut self) {
+        if let Some(player) = self.player.as_mut() {
+            player.request_stop();
+        }
         self.editor = None;
-        self.desktop_icons.take();
+        self.cursor = None;
+        // Explorer shares input queues with our child windows. Do not keep
+        // any of them alive across icon restoration or a blocking join.
+        for widget in self.widgets.values_mut() {
+            widget.close_window();
+        }
+        self.drag_preview = None;
+        self.group_editor = None;
         if self.in_tray {
             native::tray(self.main.hwnd, false);
         }
+        self.main.close_window();
+        self.desktop_icons.take();
+        self.accent.begin_shutdown();
     }
 }
 fn wake(main: usize) {
@@ -208,6 +225,7 @@ impl Desk {
             paused: false,
             hidden: false,
             acrylic,
+            exit_from_tray: false,
             in_tray: !cfg!(test) && native::tray(hwnd, true),
             visible: true,
             dirty: true,
@@ -237,8 +255,10 @@ impl Desk {
             .cloned()
         {
             if let Err(e) = d.play_local(&w) {
-                d.toast(&e.to_string(), true);
+                d.toast(&format!("{e:#}"), true);
             }
+        } else if let Err(e) = player::Player::release_orphan(&d.data) {
+            d.toast(&format!("{e:#}"), true);
         }
         if let Err(e) = d.sync_preview() {
             d.toast(&e.to_string(), true);
@@ -668,13 +688,13 @@ impl Desk {
         };
         self.player = None;
         let player = player::Player::new(&self.data, wall, self.cfg.muted)?;
-        bg.pause(false);
+        bg.pause(player.paused);
         if player.preparing() {
             bg.prepare_cache()?;
         }
+        self.paused = player.paused;
         self.player = Some(player);
         self.live = Some(bg);
-        self.paused = false;
         self.cfg.current = Some(wall.id.clone());
         self.panel.selection = None;
         self.preview = None;
@@ -1045,6 +1065,76 @@ impl Desk {
         }
     }
 
+    fn set_exit_behavior(&mut self, choice: ExitBehavior) -> Result<()> {
+        let mut config = self.cfg.clone();
+        config.exit_behavior = choice;
+        config.save(&self.data)?;
+        self.cfg = config;
+        Ok(())
+    }
+    fn exit_prompt(&mut self) {
+        if !matches!(self.panel.modal, Some(("exit", _))) {
+            self.exit_from_tray = !unsafe { IsWindowVisible(self.main.hwnd).as_bool() };
+            self.panel.modal = Some(("exit", String::new()));
+            self.panel.toast = None;
+        }
+        if !self.visible || self.exit_from_tray {
+            self.visible = true;
+            self.main.wake();
+            native::show(self.main.hwnd);
+        }
+        self.dirty = true;
+    }
+    fn dismiss_dialog(&mut self) {
+        if matches!(self.panel.modal, Some(("exit", _))) {
+            if let Some(p) = &mut self.player {
+                p.cancel_keep();
+            }
+            if std::mem::take(&mut self.exit_from_tray) && self.in_tray {
+                unsafe {
+                    let _ = ShowWindow(self.main.hwnd, SW_HIDE);
+                }
+                self.visible = false;
+            }
+        }
+        self.panel.modal = None;
+        self.panel.board = dashboard::Editor::default();
+        self.dirty = true;
+    }
+    // Only explicit quits come here. An update or OS shutdown must release
+    // the engine executable without presenting a dialog or leaving a player.
+    fn request_exit(&mut self, behavior: ExitBehavior, remember: bool) -> Result<bool> {
+        self.edited()?;
+        self.editor = None;
+        let Some(player) = self.player.as_mut() else {
+            return Ok(false);
+        };
+        match behavior {
+            ExitBehavior::Ask => self.exit_prompt(),
+            ExitBehavior::Keep => {
+                if player.pending_keep() {
+                    return Ok(true);
+                }
+                if let Err(error) = player.prepare_keep(self.paused) {
+                    self.exit_prompt();
+                    return Err(error);
+                }
+                if remember {
+                    if let Err(error) = self.set_exit_behavior(behavior) {
+                        self.player.as_mut().unwrap().cancel_keep();
+                        return Err(error);
+                    }
+                }
+            }
+            ExitBehavior::Stop => {
+                if remember {
+                    self.set_exit_behavior(behavior)?;
+                }
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
     fn action(&mut self, h: HWND, hit: Hit) -> Result<bool> {
         let id = hit.id.as_str();
         let name = hit.name;
@@ -1069,10 +1159,32 @@ impl Desk {
                     self.toggle_widget(&key.clone())?;
                 }
             }
+            "close" if matches!(self.panel.modal, Some(("exit", _))) => self.dismiss_dialog(),
             "close" if self.cfg.tray && self.in_tray => unsafe {
                 let _ = ShowWindow(main, SW_HIDE);
             },
-            "close" | "quit" => return Ok(false),
+            "close" | "quit" => return self.request_exit(self.cfg.exit_behavior, false),
+            "exitRemember" => {
+                if let Some(("exit", value)) = &mut self.panel.modal {
+                    *value = if value.is_empty() {
+                        "remember".into()
+                    } else {
+                        String::new()
+                    };
+                }
+            }
+            "exitBehavior" | "exitChoice" => {
+                let behavior = match id {
+                    "stop" => ExitBehavior::Stop,
+                    "keep" => ExitBehavior::Keep,
+                    _ => ExitBehavior::Ask,
+                };
+                if name == "exitBehavior" {
+                    self.set_exit_behavior(behavior)?;
+                } else if let Some(("exit", value)) = &self.panel.modal {
+                    return self.request_exit(behavior, value == "remember");
+                }
+            }
             "nav" => self.change_page(id.parse()?)?,
             "update" => {
                 use config::UpdateSource;
@@ -1260,10 +1372,7 @@ impl Desk {
                 self.panel.modal = None;
                 self.add_walls(name == "pickProject")?;
             }
-            "dismiss" => {
-                self.panel.modal = None;
-                self.panel.board = dashboard::Editor::default();
-            }
+            "dismiss" => self.dismiss_dialog(),
             "confirm" => {
                 let key = self
                     .panel
@@ -2342,7 +2451,7 @@ impl Desk {
                 self.edited()?;
                 self.editor = None;
             } else if self.panel.modal.is_some() {
-                self.panel.modal = None;
+                self.dismiss_dialog();
             } else if self.panel.full {
                 self.panel.full = false;
             } else if self.panel.selection.is_some() {
@@ -2406,6 +2515,17 @@ impl Desk {
                 Err(err) => self.toast(&format!("{err:#}"), true),
             }
         }
+        if let Some(p) = &mut self.player {
+            match p.try_keep() {
+                Ok(true) => return Ok(false),
+                Ok(false) => {}
+                Err(e) => {
+                    p.cancel_keep();
+                    self.exit_prompt();
+                    self.toast(&format!("无法保留壁纸引擎 · {e:#}"), true);
+                }
+            }
+        }
         self.render()?;
         // Finish edits, imports and drag operations before a normal shutdown.
         if self.updates.ready_to_exit()
@@ -2454,6 +2574,13 @@ impl Desk {
             } else {
                 500
             };
+            if self
+                .player
+                .as_ref()
+                .is_some_and(player::Player::pending_keep)
+            {
+                delay = delay.min(8);
+            }
             if self.visible && self.dirty {
                 delay = delay.min(self.main.retry_delay().unwrap_or(0));
             }

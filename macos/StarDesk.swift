@@ -63,6 +63,39 @@ final class Manager: NSObject, NSApplicationDelegate {
         show()
         return true
     }
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard desk.engine.running, !desk.updates.restarting else { return .terminateNow }
+        let prefs = UserDefaults.standard
+        var behavior = ExitBehavior(rawValue: prefs.string(forKey: "exitBehavior") ?? "") ?? .ask
+        var remember = false
+        if behavior == .ask {
+            let question = NSAlert()
+            question.messageText = "要同时结束动态壁纸引擎吗？"
+            question.informativeText = "保留后，壁纸会继续运行。重新打开 StarDesk 即可管理。"
+            question.addButton(withTitle: "同时结束")
+            question.addButton(withTitle: "保留引擎")
+            question.addButton(withTitle: "取消").keyEquivalent = "\u{1b}"
+            question.showsSuppressionButton = true
+            question.suppressionButton?.title = "记住我的选择（可在设置中更改）"
+            sender.activate(ignoringOtherApps: true)
+            switch question.runModal() {
+            case .alertFirstButtonReturn: behavior = .stop
+            case .alertSecondButtonReturn: behavior = .keep
+            default: return .terminateCancel
+            }
+            remember = question.suppressionButton?.state == .on
+        }
+        if behavior == .keep {
+            do { try desk.engine.keep(paused: desk.paused) }
+            catch {
+                show()
+                desk.alert = "无法保留壁纸引擎，已取消退出。可在设置中选择同时结束。"
+                return .terminateCancel
+            }
+        }
+        if remember { prefs.set(behavior.rawValue, forKey: "exitBehavior") }
+        return .terminateNow
+    }
     func applicationWillTerminate(_ notification: Notification) { desk.engine.stop() }
 }
 

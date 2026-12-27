@@ -55,8 +55,16 @@ final class Desk: ObservableObject {
         }
     }
     func start() {
-        if let previous = walls.first(where: { $0.id == applied }) { apply(previous) }
-        else { applied = nil }
+        let previous = walls.first(where: { $0.id == applied })
+        do {
+            if let state = try engine.resume(previous, muted: muted) {
+                paused = state
+                selected = applied
+            } else if let previous { apply(previous) }
+            else { applied = nil }
+        } catch {
+            alert = "无法连接保留的壁纸引擎，请重新打开 StarDesk。"
+        }
         let keys = prefs.stringArray(forKey: "cards") ?? []
         if keys.contains(where: { $0.hasPrefix("group:") }) { scan() }
         for key in keys { toggle(key) }

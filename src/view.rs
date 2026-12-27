@@ -2210,6 +2210,13 @@ impl Painter<'_, '_> {
                 "tray",
                 cfg.tray,
             ),
+            (
+                "power",
+                "退出时的壁纸引擎",
+                "仅影响 StarDesk 自带引擎，收起到托盘时继续运行",
+                "exitBehavior",
+                false,
+            ),
         ];
         // Keep the same geometry in the glass and control passes. The scroll
         // thumb sits outside r, so the margins below are independent of overflow.
@@ -2265,7 +2272,7 @@ impl Painter<'_, '_> {
                 - 16.
                 - match key {
                     "autostart" => 266.,
-                    "desktopIcons" | "menuStyle" => 250.,
+                    "desktopIcons" | "menuStyle" | "exitBehavior" => 250.,
                     "opacity" => 160.,
                     "system_accent" => 108.,
                     _ => 72.,
@@ -2318,11 +2325,17 @@ impl Painter<'_, '_> {
                     }
                     self.toggle(x + w - 72., y + 23., on, "option", key);
                 }
-                "desktopIcons" | "menuStyle" => {
-                    use crate::config::{IconMode, MenuStyle};
+                "desktopIcons" | "menuStyle" | "exitBehavior" => {
+                    use crate::config::{ExitBehavior, IconMode, MenuStyle};
                     let start = x + w - 250.;
                     self.g.fill([start, y + 16., 223., 38.], 19., DARK, 0.22);
-                    let options = if key == "menuStyle" {
+                    let options = if key == "exitBehavior" {
+                        [
+                            (cfg.exit_behavior == ExitBehavior::Ask, "ask", "每次询问"),
+                            (cfg.exit_behavior == ExitBehavior::Stop, "stop", "结束"),
+                            (cfg.exit_behavior == ExitBehavior::Keep, "keep", "保留"),
+                        ]
+                    } else if key == "menuStyle" {
                         [
                             (cfg.menu_style == MenuStyle::Auto, "auto", "跟随系统"),
                             (cfg.menu_style == MenuStyle::Classic, "classic", "经典"),
@@ -2454,6 +2467,7 @@ impl Painter<'_, '_> {
                 "add" => "手动添加",
                 "assign" => "调整分组",
                 "newGroup" => "新建分组",
+                "exit" => "退出 StarDesk",
                 "deleteGroup" => "删除分组",
                 _ => "从壁纸库删除",
             },
@@ -2462,6 +2476,39 @@ impl Painter<'_, '_> {
         );
         self.button([x + w - 52., y + 16., 32., 32.], "dismiss", "", "x");
         match key {
+            "exit" => {
+                self.label(
+                    [x + 24., y + 63., w - 48., 25.],
+                    "要同时结束动态壁纸引擎吗？",
+                    16,
+                    1,
+                );
+                self.soft(
+                    [x + 24., y + 91., w - 48., 24.],
+                    "保留后，壁纸会继续运行。重新打开 StarDesk 即可管理。",
+                );
+                let remember = [x + 24., y + 126., w - 48., 39.];
+                self.g.fill(remember, 12., WHITE, 0.06);
+                self.label([x + 37., y + 126., 115., 39.], "记住我的选择", 14, 1);
+                self.soft([x + 152., y + 126., 180., 39.], "可在设置中更改");
+                self.toggle(x + w - 80., y + 134., id == "remember", "exitRemember", "");
+                self.hit(remember, "exitRemember", "");
+                self.pill([x + 24., y + 185., 86., 38.], "dismiss", "", "取消", false);
+                self.pill(
+                    [x + w - 278., y + 185., 120., 38.],
+                    "exitChoice",
+                    "keep",
+                    "保留引擎",
+                    false,
+                );
+                self.pill(
+                    [x + w - 144., y + 185., 120., 38.],
+                    "exitChoice",
+                    "stop",
+                    "同时结束",
+                    true,
+                );
+            }
             "newGroup" => {
                 let field = [x + 23., y + 68., w - 46., 49.];
                 self.g.fill(field, 13., WHITE, 0.11);
