@@ -1,9 +1,10 @@
-"""Publish a single backward-compatible manifest after verifying all six packages."""
+"""Publish a single backward-compatible manifest after verifying every package."""
 import base64
 import hashlib
 import os
 import subprocess
 import sys
+import struct
 import tempfile
 import json
 from pathlib import Path
@@ -38,6 +39,14 @@ def verify_zip(path, mac):
             required.update(["StarDesk.exe", "StarDeskEngine.exe"])
         check(len(names) == len(required) and set(names) == required, f"Unexpected contents: {names}")
         check(archive.testzip() is None, "Invalid ZIP")
+        if not mac:
+            expected = 0x014C if path.name.endswith("-windows-x86.zip") else 0x8664
+            for name in ("StarDesk.exe", "StarDeskEngine.exe"):
+                data = archive.read(name)
+                offset, = struct.unpack_from("<I", data, 0x3C)
+                signature, machine = struct.unpack_from("<4sH", data, offset)
+                check(data[:2] == b"MZ" and signature == b"PE\0\0" and machine == expected,
+                      f"Wrong executable architecture for {path.name}/{name}")
 
 
 def sign_packages(version, packages):
@@ -71,6 +80,8 @@ def main():
     for key, suffix in [
         ("windows_portable", "windows-x64.zip"),
         ("windows_installer", "windows-x64-setup.exe"),
+        ("windows_x86_portable", "windows-x86.zip"),
+        ("windows_x86_installer", "windows-x86-setup.exe"),
         ("macos_portable", "macos-universal.zip"),
         ("macos_arm64_installer", "macos-arm64.pkg"),
         ("macos_x64_installer", "macos-x64.pkg"),

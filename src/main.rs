@@ -596,7 +596,7 @@ impl Desk {
                 SetWindowLongPtrW(
                     v.hwnd,
                     GWLP_USERDATA,
-                    isize::from(!self.cfg.locked && !self.cfg.collapsed.contains(key)),
+                    (!self.cfg.locked && !self.cfg.collapsed.contains(key)).into(),
                 );
                 let _ = SetLayeredWindowAttributes(
                     v.hwnd,
@@ -916,7 +916,7 @@ impl Desk {
             SetWindowLongPtrW(
                 hwnd,
                 GWLP_USERDATA,
-                isize::from(!self.cfg.locked && !self.cfg.collapsed.contains(key)),
+                (!self.cfg.locked && !self.cfg.collapsed.contains(key)).into(),
             );
         }
         self.panel.hits.remove(&(hwnd.0 as usize));

@@ -277,8 +277,9 @@ fn request_consent(owner: HWND, s: &Schedule, desired: Option<Level>) -> Result<
             }
             return Err(e).context("未能请求管理员授权");
         }
-        ensure!(!info.hProcess.is_invalid(), "未能获取 Windows 授权结果");
-        let child = Owned::new(info.hProcess);
+        let process = info.hProcess;
+        ensure!(!process.is_invalid(), "未能获取 Windows 授权结果");
+        let child = Owned::new(process);
         ensure!(
             WaitForSingleObject(*child, INFINITE) == WAIT_OBJECT_0,
             "无法确认授权结果"

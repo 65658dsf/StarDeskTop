@@ -21,6 +21,12 @@ use std::{
 const REPO: &str = "65658dsf/StarDeskTop";
 const MIRROR: &str = "oss.xzncraft.cn";
 const ROOT: &str = "/xzn/StarDesktop";
+// Follow the running binary, including x86 on a 64-bit OS. Preserve the
+// original x64 keys and top-level ZIP fields for existing installations.
+#[cfg(target_arch = "x86")]
+const WINDOWS: (&str, &str, &str) = ("x86", "windows_x86_installer", "windows_x86_portable");
+#[cfg(not(target_arch = "x86"))]
+const WINDOWS: (&str, &str, &str) = ("x64", "windows_installer", "windows_portable");
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const CHECK_INTERVAL: Duration = Duration::from_secs(24 * 3600);
 
@@ -43,7 +49,7 @@ impl Release {
             ".zip"
         };
         ensure!(
-            self.filename == format!("StarDesk-{}-windows-x64{suffix}", self.version),
+            self.filename == format!("StarDesk-{}-windows-{}{suffix}", self.version, WINDOWS.0),
             "更新包名称不正确"
         );
         ensure!(
@@ -68,12 +74,17 @@ impl Release {
         version(number)?;
         // Both editions prefer Setup. Only a missing installer allows the
         // legacy ZIP fallback. Never downgrade on a malformed or bad signature.
-        let setup = manifest
-            .get("packages")
-            .and_then(|p| p.get("windows_installer"));
-        let (mut package, suffix) = match setup {
+        let (arch, installer, portable) = WINDOWS;
+        let packages = &manifest["packages"];
+        let (mut package, suffix) = match packages.get(installer) {
             Some(entry) => (entry.clone(), "-setup.exe"),
-            None => (manifest.clone(), ".zip"),
+            None => {
+                let zip = packages
+                    .get(portable)
+                    .or_else(|| (arch == "x64").then_some(&manifest))
+                    .context("缺少适用于 Windows x86 的更新包")?;
+                (zip.clone(), ".zip")
+            }
         };
         package
             .as_object_mut()
@@ -81,7 +92,7 @@ impl Release {
             .insert("version".into(), number.into());
         let release: Self = serde_json::from_value(package)?;
         ensure!(
-            release.filename == format!("StarDesk-{number}-windows-x64{suffix}"),
+            release.filename == format!("StarDesk-{number}-windows-{arch}{suffix}"),
             "更新包名称不正确"
         );
         ensure!(
@@ -578,11 +589,14 @@ mod tests {
     use super::*;
 
     fn manifest() -> serde_json::Value {
+        let (arch, _, portable) = WINDOWS;
         serde_json::json!({
             "version": "1.10.0",
-            "filename": "StarDesk-1.10.0-windows-x64.zip",
-            "size": 3,
-            "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            "packages": {(portable): {
+                "filename": format!("StarDesk-1.10.0-windows-{arch}.zip"),
+                "size": 3,
+                "sha256":"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            }}
         })
     }
 
@@ -662,7 +676,7 @@ mod tests {
             ("size", (512 * 1024 * 1024 + 1).into()),
         ] {
             let mut json = manifest();
-            json[field] = value;
+            json["packages"][WINDOWS.2][field] = value;
             assert!(Release::parse(&json.to_string()).is_err());
         }
         Ok(())
@@ -670,24 +684,38 @@ mod tests {
 
     #[test]
     fn prefer_installer_and_only_fall_back_when_absent() -> Result<()> {
+        let (arch, installer, portable) = WINDOWS;
         let mut data = manifest();
         assert!(!Release::parse(&data.to_string())?.installer());
-        data["packages"] = serde_json::json!({"windows_installer": {
-            "filename": "StarDesk-1.10.0-windows-x64-setup.exe",
+        data["packages"][installer] = serde_json::json!({
+            "filename": format!("StarDesk-1.10.0-windows-{arch}-setup.exe"),
             "size": 999,
             "sha256": "a".repeat(64)
-        }});
+        });
         let setup = Release::parse(&data.to_string())?;
         assert!(setup.installer());
         assert_eq!(setup.size, 999);
         assert!(setup.authorize().is_err());
         let mut only_installer = data.clone();
-        only_installer.as_object_mut().unwrap().remove("filename");
+        only_installer["packages"]
+            .as_object_mut()
+            .unwrap()
+            .remove(portable);
         assert!(Release::parse(&only_installer.to_string())?.installer());
-        data["packages"]["windows_installer"]["filename"] = data["filename"].clone();
-        assert!(Release::parse(&data.to_string()).is_err());
-        data["packages"]["windows_installer"]["filename"] = "../other.exe".into();
-        assert!(Release::parse(&data.to_string()).is_err());
+        let other = if arch == "x86" { "x64" } else { "x86" };
+        for name in [
+            format!("StarDesk-1.10.0-windows-{other}-setup.exe"),
+            format!("StarDesk-1.10.0-windows-{arch}.zip"),
+            "../other.exe".into(),
+        ] {
+            data["packages"][installer]["filename"] = name.into();
+            assert!(Release::parse(&data.to_string()).is_err());
+        }
+        let legacy = serde_json::json!({
+            "version":"1.10.0","filename":"StarDesk-1.10.0-windows-x64.zip",
+            "size":3, "sha256":"a".repeat(64)
+        });
+        assert_eq!(Release::parse(&legacy.to_string()).is_ok(), arch == "x64");
         Ok(())
     }
     #[test]

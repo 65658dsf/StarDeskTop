@@ -17,6 +17,10 @@ if ($manifest.packages) {
         macos_x64_installer = 'macos-x64.pkg'
         macos_universal_installer = 'macos-universal.pkg'
     }
+    if ([version]$manifest.version -ge [version]'1.0.4') {
+        $formats['windows_x86_portable'] = 'windows-x86.zip'
+        $formats['windows_x86_installer'] = 'windows-x86-setup.exe'
+    }
     $names = foreach ($key in $formats.Keys) {
         $entry = $manifest.packages.$key
         if ($entry.filename -cne "StarDesk-$($manifest.version)-$($formats[$key])") {

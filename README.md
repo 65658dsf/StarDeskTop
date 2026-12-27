@@ -23,8 +23,8 @@
 
 | 功能 | 你可以做什么 |
 | --- | --- |
-| 🍋 默认壁纸 | 安装时或便携版首次启动时下载五张静态壁纸和一段 4K 视频。可以按需删除，也可以在设置中补齐。 |
-| 🌌 独立播放器 | 导入本地视频、动图或图片，也能直接播放 Wallpaper Engine 视频项目。 |
+| 🍋 默认壁纸 | 全新安装可下载五张静态壁纸和一段 4K 视频。更新时保留你的选择，想恢复时在设置中补齐。 |
+| 🌌 独立播放器 | 播放本地视频、动图和图片。退出时可以保留壁纸引擎，下次打开继续管理。 |
 | 🧩 Windows 扩展 | 读取已运行的 Wallpaper Engine 和本地创意工坊项目，使用它打开场景或网页壁纸。 |
 | 🫧 玻璃界面 | Windows 使用原生图形渲染和边缘折射，Mac 使用系统半透明材质。 |
 | 🕒 桌面组件 | 添加时钟、日历、便签和多个图标分组。卡片可以拖动和缩放，重新打开时保留布局。 |
@@ -47,13 +47,16 @@
 | 设备 | 安装包文件名结尾 | 便携包文件名结尾 |
 | --- | --- | --- |
 | Windows x64 | `windows-x64-setup.exe` | `windows-x64.zip` |
+| Windows x86（32 位） | `windows-x86-setup.exe` | `windows-x86.zip` |
 | Mac 搭载 Apple 芯片 | `macos-arm64.pkg` | `macos-universal.zip` |
 | Mac 搭载 Intel 处理器 | `macos-x64.pkg` | `macos-universal.zip` |
 | Mac 通用版 | `macos-universal.pkg` | `macos-universal.zip` |
 
 > Mac 需要 macOS 13 或更高版本。三种安装包共用一份通用便携版。当前 Mac 版未使用 Apple Developer ID 签名和公证，系统可能拦截首次打开。请先核对下载来源和 SHA-256。
 
-> 从 1.0.3 开始，安装包和便携包都不含默认壁纸。离线也可以先导入本地文件，联网后在「设置」点「补齐默认壁纸」。
+> 在 Windows 的「设置 → 系统 → 关于」查看系统类型。64 位选 x64，32 位选 x86。后续更新沿用已安装程序的架构。
+
+> 安装包和便携包都不含默认壁纸。已有壁纸或正在升级时会跳过下载。离线也可以先导入本地文件，联网后在「设置」点「补齐默认壁纸」。
 
 > 从 1.0.0 或 1.0.1 升级需要[手动更新一次](docs/usage.md#软件更新)。从 1.0.2 开始，安装版沿用原目录，便携版跟随程序当前位置。自动更新会保留 `Wallpapers` 目录和已删除默认壁纸的选择。
 
@@ -67,7 +70,7 @@
 
 ## 🛠️ 本地开发
 
-**Windows** 需要 x64 系统、Rust 稳定版 MSVC 工具链、Visual Studio 的「使用 C++ 的桌面开发」、Windows SDK（含 `rc.exe` 和 `fxc.exe`）以及 Windows 媒体组件。管理界面使用 Win32、Direct3D 11、Direct2D 和 DirectWrite。独立播放器与管理程序一同编译。
+**Windows** 在 x64 开发机上构建 x64 和 x86 包。需要 Rust 稳定版 MSVC 工具链、Visual Studio 的「使用 C++ 的桌面开发」、Windows SDK（含 `rc.exe` 和 `fxc.exe`）以及 Windows 媒体组件。管理界面使用 Win32、Direct3D 11、Direct2D 和 DirectWrite。独立播放器与管理程序一同编译。
 
 在项目根目录打开 PowerShell。构建安装包需要 Inno Setup 6.3 或更新版本，只构建便携包可给打包命令加 `-PortableOnly`。
 
@@ -81,11 +84,13 @@ cargo run --locked --bin stardesk
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-cargo build --release --locked --bins
-.\scripts\package.ps1
+rustup target add i686-pc-windows-msvc
+cargo test --locked --target i686-pc-windows-msvc
+.\scripts\package.ps1 -Architecture x64
+.\scripts\package.ps1 -Architecture x86
 ```
 
-Windows 打包脚本把 ZIP 和安装 EXE 写入 `dist`。
+Windows 打包脚本把 ZIP 和安装 EXE 写入 `dist`，默认构建 x64。
 
 下列实机测试需要可交互的 Windows 桌面。测试使用独立配置，临时显示更新窗口、卡片编辑器、壁纸和组件，结束后会撤下临时窗口。
 
@@ -107,7 +112,7 @@ ditto -x -k dist/StarDesk-*-macos-universal.zip target/preview
 open target/preview/StarDesk.app
 ```
 
-两个平台的包都放在 `dist`。GitHub Actions 收齐六个包后统一生成校验文件和更新清单。发布版本和配置大陆镜像见[发布指南](docs/release.md)。
+两个平台的包都放在 `dist`。GitHub Actions 收齐八个包后统一生成校验文件和更新清单。发布版本和配置大陆镜像见[发布指南](docs/release.md)。
 
 ## ⭐ Star History
 

@@ -13,8 +13,12 @@ Uninstallable=not PortableUpdate
 CreateUninstallRegKey=not PortableUpdate
 DisableDirPage=no
 PrivilegesRequired=lowest
+#ifdef X86Build
+ArchitecturesAllowed=x86compatible
+#else
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
+#endif
 DisableProgramGroupPage=yes
 WizardStyle=modern
 UninstallDisplayIcon={app}\StarDesk.exe

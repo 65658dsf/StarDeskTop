@@ -1,13 +1,14 @@
 # Run only on a disposable GitHub-hosted Windows worker.
+param([ValidateSet('x64','x86')][string]$Architecture = 'x64')
 $ErrorActionPreference = 'Stop'
 if ($env:GITHUB_ACTIONS -ne 'true' -or $env:RUNNER_ENVIRONMENT -ne 'github-hosted') {
     throw 'Requires an isolated GitHub-hosted runner.'
 }
-$setup = (Get-Item 'dist\StarDesk-*-windows-x64-setup.exe').FullName
+$setup = (Get-Item "dist\StarDesk-*-windows-$Architecture-setup.exe").FullName
 $testRoot = Join-Path $env:RUNNER_TEMP ([guid]::NewGuid().ToString())
 $destination = Join-Path $testRoot '自定义 StarDesk'
 $reference = Join-Path $testRoot 'portable'
-Expand-Archive -Path 'dist\StarDesk-*-windows-x64.zip' -DestinationPath $reference
+Expand-Archive -Path "dist\StarDesk-*-windows-$Architecture.zip" -DestinationPath $reference
 function Invoke-Setup([switch]$Remember, [switch]$Updating) {
     $flags = @('/SP-','/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/NOICONS','/TASKS=wallpapers','/NOCLOSEAPPLICATIONS','/NORESTARTAPPLICATIONS')
     if ($Updating) { $flags += '/STARDESKUPDATE=1' }

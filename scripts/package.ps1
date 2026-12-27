@@ -1,4 +1,8 @@
-param([switch]$PortableOnly, [string]$OutputDir = 'dist')
+param(
+    [switch]$PortableOnly,
+    [string]$OutputDir = 'dist',
+    [ValidateSet('x64','x86')][string]$Architecture = 'x64'
+)
 $ErrorActionPreference = 'Stop'
 Push-Location -LiteralPath (Join-Path $PSScriptRoot '..')
 try {
@@ -9,7 +13,8 @@ try {
     if ((rustc -vV) -notcontains 'host: x86_64-pc-windows-msvc') {
         throw 'Use the x86_64-pc-windows-msvc toolchain.'
     }
-    cargo build --release --locked --bins
+    $target = if ($Architecture -eq 'x86') { 'i686-pc-windows-msvc' } else { 'x86_64-pc-windows-msvc' }
+    cargo build --release --locked --target $target --bins
     if ($LASTEXITCODE) { throw 'Build failed.' }
     $out = (New-Item -ItemType Directory -Path $OutputDir -Force).FullName
     # Never include user imports, previously built packages or settings in a release.
@@ -17,7 +22,7 @@ try {
     New-Item -ItemType Directory -Path $stage | Out-Null
     foreach ($name in 'StarDesk.exe','StarDeskEngine.exe') {
         $exe = Join-Path $stage $name
-        Copy-Item -LiteralPath (Join-Path $metadata.target_directory "release\$name") -Destination $exe
+        Copy-Item -LiteralPath (Join-Path $metadata.target_directory "$target\release\$name") -Destination $exe
         $bin = Get-Item -LiteralPath $exe
         if ($bin.VersionInfo.ProductVersion -cne $version -or $bin.Length -gt 20MB) {
             throw "Unexpected product version or embedded media in $name"
@@ -26,7 +31,7 @@ try {
     foreach ($name in 'usage.md','Lucide-LICENSE.txt','ThirdPartyNotices.txt') {
         Copy-Item -LiteralPath "docs\$name" -Destination $stage
     }
-    $prefix = "StarDesk-$version-windows-x64"
+    $prefix = "StarDesk-$version-windows-$Architecture"
     $zip = Join-Path $out "$prefix.zip"
     Compress-Archive -Path "$stage\*" -DestinationPath $zip -CompressionLevel Optimal -Force
     Get-Item -LiteralPath $zip | Select-Object FullName,Length
@@ -37,7 +42,9 @@ try {
                 Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
         }
         if (!$compiler) { throw 'Install Inno Setup 6.3 or later, or specify -PortableOnly.' }
-        & $compiler /Qp "/DStage=$stage" "/DVersion=$version" "/O$out" "/F$prefix-setup" "$PSScriptRoot\StarDesk.iss"
+        $defines = @()
+        if ($Architecture -eq 'x86') { $defines += '/DX86Build' }
+        & $compiler /Qp @defines "/DStage=$stage" "/DVersion=$version" "/O$out" "/F$prefix-setup" "$PSScriptRoot\StarDesk.iss"
         if ($LASTEXITCODE) { throw 'Installer build failed.' }
         Get-Item -LiteralPath (Join-Path $out "$prefix-setup.exe") | Select-Object FullName,Length
     }

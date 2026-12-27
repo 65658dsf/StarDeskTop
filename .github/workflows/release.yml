@@ -24,7 +24,15 @@ concurrency:
 
 jobs:
   windows:
-    name: Windows x64 · portable and installer
+    name: Windows ${{ matrix.arch }} · portable and installer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            target: x86_64-pc-windows-msvc
+          - arch: x86
+            target: i686-pc-windows-msvc
     if: github.event_name == 'push' || (inputs.check_only && !inputs.test_intel)
     runs-on: windows-latest
     timeout-minutes: 35
@@ -38,6 +46,7 @@ jobs:
           rustup toolchain install stable --profile minimal --component rustfmt,clippy --no-self-update
           if ($LASTEXITCODE) { throw 'Rust installation failed' }
           rustup default stable
+          rustup target add ${{ matrix.target }}
       - name: Check release version
         if: github.event_name == 'push'
         shell: pwsh
@@ -48,8 +57,8 @@ jobs:
             throw 'The stable release tag must match Cargo.toml'
           }
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked --all-targets -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --locked --target ${{ matrix.target }} --all-targets -- -D warnings
+      - run: cargo test --locked --target ${{ matrix.target }}
       - name: Build and test ZIP and installer
         shell: pwsh
         run: |
@@ -59,16 +68,16 @@ jobs:
             choco install innosetup -y --no-progress
             if ($LASTEXITCODE) { throw "Inno Setup installation failed." }
           }
-          ./scripts/package.ps1
-          ./scripts/test-installer.ps1
+          ./scripts/package.ps1 -Architecture ${{ matrix.arch }}
+          ./scripts/test-installer.ps1 -Architecture ${{ matrix.arch }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: stardesk-windows
+          name: stardesk-windows-${{ matrix.arch }}
           compression-level: 0
           if-no-files-found: error
           path: |
-            dist/StarDesk-*-windows-x64.zip
-            dist/StarDesk-*-windows-x64-setup.exe
+            dist/StarDesk-*-windows-${{ matrix.arch }}.zip
+            dist/StarDesk-*-windows-${{ matrix.arch }}-setup.exe
 
   macos:
     name: macOS · Apple silicon, Intel and universal
@@ -149,7 +158,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         shell: pwsh
         run: |
-          gh release download -D dist -p latest.json -p SHA256SUMS.txt -p 'StarDesk-*-windows-x64.zip' -p 'StarDesk-*-windows-x64-setup.exe' -p 'StarDesk-*-macos-universal.zip' -p 'StarDesk-*-macos-*.pkg'
+          gh release download -D dist -p latest.json -p SHA256SUMS.txt -p 'StarDesk-*-windows-*.zip' -p 'StarDesk-*-windows-*-setup.exe' -p 'StarDesk-*-macos-universal.zip' -p 'StarDesk-*-macos-*.pkg'
       - name: Check public release directories and SHA-256 hashes
         shell: pwsh
         run: ./scripts/mirror.ps1

@@ -445,7 +445,10 @@ pub fn tray(h: HWND, enable: bool) -> bool {
         ..Default::default()
     };
     let name: Vec<_> = "StarDesk".encode_utf16().collect();
-    data.szTip[..name.len()].copy_from_slice(&name);
+    // NOTIFYICONDATAW is packed on x86. Borrow an aligned local array.
+    let mut tip = data.szTip;
+    tip[..name.len()].copy_from_slice(&name);
+    data.szTip = tip;
     unsafe {
         // TaskbarCreated may arrive just after a successful initial NIM_ADD.
         if enable {

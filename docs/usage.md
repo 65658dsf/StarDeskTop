@@ -2,14 +2,15 @@
 
 ## 下载安装
 
-在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载，或在 [CNB](https://oss.xzncraft.cn/xzn/StarDesktop/CNB) 和 [GitHub 镜像](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror) 中打开最新的版本目录，例如 `v1.0.3`。每台电脑只需要下载一个包。
+在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载，或在 [CNB](https://oss.xzncraft.cn/xzn/StarDesktop/CNB) 和 [GitHub 镜像](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror) 中打开最新的版本目录，例如 `v1.0.4`。每台电脑只需要下载一个包。
 
 | 系统 | 安装版 | 便携版 |
 | --- | --- | --- |
 | Windows x64 | `windows-x64-setup.exe` | `windows-x64.zip` |
+| Windows x86（32 位） | `windows-x86-setup.exe` | `windows-x86.zip` |
 | macOS 13 及以上 | Apple 芯片选 `macos-arm64.pkg`，Intel 选 `macos-x64.pkg`，两者通用选 `macos-universal.pkg` | `macos-universal.zip` |
 
-**下载默认壁纸** 1.0.3 起，安装包和便携包只包含程序和文档。Windows 安装时默认勾选「下载默认壁纸」，可以取消。Mac 安装到用户目录后尝试下载。便携版在首次启动时检查。仅在全新安装且壁纸目录中没有已有壁纸时自动下载。安装目录中有导入的作品或已有默认壁纸时直接跳过。手动覆盖安装和自动更新也会跳过，即使整个 `Wallpapers` 目录已被删除。没有网络仍可使用自己的壁纸。
+**下载默认壁纸** 1.0.3 起，安装包和便携包只包含程序和文档。Windows 安装时默认勾选「下载默认壁纸」，可以取消。Mac 安装到用户目录后尝试下载。便携版在首次启动时检查。全新安装时，如果 `Wallpapers` 里已有个人壁纸、导入项目或默认壁纸，就会跳过下载。手动覆盖安装和自动更新也会跳过，即使整个 `Wallpapers` 目录已被删除。没有网络仍可使用自己的壁纸。
 
 **删除与恢复** 五张静态图放在 `Wallpapers/Default/images`，4K 视频和封面放在 `Wallpapers/Default/videos`，共约 48 MiB。删除后刷新即可，升级和重启都不会补回。想恢复或下载中断时，在设置中点「补齐默认壁纸」，已存在的文件会跳过。下载会先检查大小和 SHA-256，校验通过才写入正式文件。默认壁纸独立于更新包。自动线路优先从 [OpenList 默认壁纸目录](https://oss.xzncraft.cn/xzn/StarDesktop/Wallpapers/Default) 下载，失败时可从项目固定版本的 GitHub 原文件获取。指定线路时只使用所选来源。
 
@@ -35,13 +36,13 @@
 
 从 1.0.2 开始，Windows 和 Mac 默认自动检查、下载并安装后续正式版。安装完成后 StarDesk 会重启。此前已关闭自动检查的用户会保留原选择。
 
-1.0.3 及以后的客户端优先下载 Windows 安装 EXE 或 Mac 安装 PKG。便携版会从安装包提取程序，保留便携模式和当前目录。只有发布清单缺少匹配的安装包时才会自动改用通用或对应平台的便携 ZIP。签名或文件校验失败时会停止更新。
+Windows 更新时会保持程序架构，32 位程序在 64 位系统上也会继续使用 x86 包。1.0.3 及以后的客户端优先下载 Windows 安装 EXE 或 Mac 安装 PKG。便携版会从安装包提取程序，保留便携模式和当前目录。只有发布清单缺少匹配的安装包时才会自动改用通用或对应平台的便携 ZIP。签名或文件校验失败时会停止更新。
 
 - **Windows** 打开「设置」，点击右上角的「软件更新」。启动约 12 秒后检查一次，运行期间每隔 24 小时再检查。点击目录可在资源管理器中查看。安装版沿用当前安装目录，便携版只替换当前程序目录里的两个 EXE。正在导入、编辑或拖动时，程序会等操作结束后再重启。
 - **Mac** 打开「设置 → 软件更新」。启动时检查新版本，更新时保留应用所在位置和旁边的壁纸目录。若应用位于只读磁盘或系统隔离路径，先将整个文件夹移到可写位置。
 - **自己决定安装时间** 可关闭「自动安装更新」，保留自动检查。发现新版后点「下载并安装」。Windows 也可先点「仅下载」，稍后点「立即安装」。关闭自动检查会同时关闭自动安装。
 
-> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.0.3。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。从 1.0.0 升级后如缺少默认壁纸，请在设置中补齐。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
+> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.0.4。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。从 1.0.0 升级后如缺少默认壁纸，请在设置中补齐。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
 
 | 下载线路 | 何时使用 |
 | --- | --- |
