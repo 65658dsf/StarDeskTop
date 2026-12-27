@@ -1078,7 +1078,10 @@ impl Desk {
             self.panel.modal = Some(("exit", String::new()));
             self.panel.toast = None;
         }
-        if !self.visible || self.exit_from_tray {
+        if !self.visible
+            || self.exit_from_tray
+            || unsafe { GetForegroundWindow() } != self.main.hwnd
+        {
             self.visible = true;
             self.main.wake();
             native::show(self.main.hwnd);
@@ -1101,9 +1104,34 @@ impl Desk {
         self.panel.board = dashboard::Editor::default();
         self.dirty = true;
     }
+    fn remember_exit(&self) -> bool {
+        matches!(&self.panel.modal, Some(("exit", value)) if value == "remember")
+    }
+    fn finish_keep(&mut self) -> Result<bool> {
+        let remember = self.remember_exit();
+        let Some(player) = &mut self.player else {
+            return Ok(false);
+        };
+        if !player.keep_ready()? {
+            return Ok(false);
+        }
+        if remember && self.cfg.exit_behavior != ExitBehavior::Keep {
+            let mut config = self.cfg.clone();
+            config.exit_behavior = ExitBehavior::Keep;
+            config.save(&self.data)?;
+            if let Err(e) = player.commit_keep() {
+                self.cfg.save(&self.data)?;
+                return Err(e);
+            }
+            self.cfg = config;
+        } else {
+            player.commit_keep()?;
+        }
+        Ok(true)
+    }
     // Only explicit quits come here. An update or OS shutdown must release
     // the engine executable without presenting a dialog or leaving a player.
-    fn request_exit(&mut self, behavior: ExitBehavior, remember: bool) -> Result<bool> {
+    fn request_exit(&mut self, behavior: ExitBehavior) -> Result<bool> {
         self.edited()?;
         self.editor = None;
         let Some(player) = self.player.as_mut() else {
@@ -1119,15 +1147,12 @@ impl Desk {
                     self.exit_prompt();
                     return Err(error);
                 }
-                if remember {
-                    if let Err(error) = self.set_exit_behavior(behavior) {
-                        self.player.as_mut().unwrap().cancel_keep();
-                        return Err(error);
-                    }
+                if player.preparing() {
+                    self.exit_prompt();
                 }
             }
             ExitBehavior::Stop => {
-                if remember {
+                if self.remember_exit() {
                     self.set_exit_behavior(behavior)?;
                 }
                 return Ok(false);
@@ -1163,7 +1188,7 @@ impl Desk {
             "close" if self.cfg.tray && self.in_tray => unsafe {
                 let _ = ShowWindow(main, SW_HIDE);
             },
-            "close" | "quit" => return self.request_exit(self.cfg.exit_behavior, false),
+            "close" | "quit" => return self.request_exit(self.cfg.exit_behavior),
             "exitRemember" => {
                 if let Some(("exit", value)) = &mut self.panel.modal {
                     *value = if value.is_empty() {
@@ -1181,8 +1206,8 @@ impl Desk {
                 };
                 if name == "exitBehavior" {
                     self.set_exit_behavior(behavior)?;
-                } else if let Some(("exit", value)) = &self.panel.modal {
-                    return self.request_exit(behavior, value == "remember");
+                } else if matches!(self.panel.modal, Some(("exit", _))) {
+                    return self.request_exit(behavior);
                 }
             }
             "nav" => self.change_page(id.parse()?)?,
@@ -2180,10 +2205,16 @@ impl Desk {
             }
         }
         let preparing = self.player.as_ref().is_some_and(player::Player::preparing);
+        let keeping = self
+            .player
+            .as_ref()
+            .is_some_and(player::Player::pending_keep);
         let mut changed = false;
         if let Some(bg) = &mut self.live {
             let idle = !preparing && (!self.visible || self.preview.is_some());
-            bg.pause(self.paused || idle);
+            // A paused desktop stays paused. Only the isolated encoder needs
+            // the rest of the frames to finish a pending keep request.
+            bg.pause((self.paused && !(keeping && preparing)) || idle);
             if idle {
                 bg.release_decoder();
             }
@@ -2282,6 +2313,7 @@ impl Desk {
             active: current.as_deref(),
             paused: self.paused,
             local: self.live.is_some(),
+            keeping,
             hidden: self.hidden,
             engine: self.engine.running.is_some(),
             acrylic: self.acrylic,
@@ -2515,20 +2547,24 @@ impl Desk {
                 Err(err) => self.toast(&format!("{err:#}"), true),
             }
         }
-        if let Some(p) = &mut self.player {
-            match p.try_keep() {
-                Ok(true) => return Ok(false),
-                Ok(false) => {}
-                Err(e) => {
+        match self.finish_keep() {
+            Ok(true) => return Ok(false),
+            Ok(false) => {}
+            Err(e) => {
+                if let Some(p) = &mut self.player {
                     p.cancel_keep();
-                    self.exit_prompt();
-                    self.toast(&format!("无法保留壁纸引擎 · {e:#}"), true);
                 }
+                self.exit_prompt();
+                self.toast(&format!("无法保留壁纸引擎 · {e:#}"), true);
             }
         }
         self.render()?;
         // Finish edits, imports and drag operations before a normal shutdown.
         if self.updates.ready_to_exit()
+            && !self
+                .player
+                .as_ref()
+                .is_some_and(player::Player::pending_keep)
             && self.fetching_defaults.is_none()
             && self.importing.is_none()
             && self.starting.is_none()

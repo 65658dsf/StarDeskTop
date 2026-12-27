@@ -120,15 +120,18 @@ impl Image {
         Ok(())
     }
 }
-fn open_file(path: &Path) -> Result<File> {
+fn open_file(path: &Path, commands: &std::thread::JoinHandle<()>) -> Result<Option<File>> {
     let start = Instant::now();
     loop {
         if let Ok(mut file) = File::open(path).or_else(|_| File::open(path.with_extension("part")))
         {
             let mut header = [0; 8];
             if file.read_exact(&mut header).is_ok() && &header == b"STARDW02" {
-                return Ok(file);
+                return Ok(Some(file));
             }
+        }
+        if commands.is_finished() {
+            return Ok(None);
         }
         ensure!(
             start.elapsed() < Duration::from_secs(8),
@@ -147,8 +150,16 @@ impl Drop for Layer {
 }
 fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
-    std::thread::spawn(move || engine_control::listen(Box::new(io::stdin().lock()), tx));
-    let mut file = (!direct).then(|| open_file(path)).transpose()?;
+    let commands =
+        std::thread::spawn(move || engine_control::listen(Box::new(io::stdin().lock()), tx));
+    let mut file = if direct {
+        None
+    } else {
+        open_file(path, &commands)?
+    };
+    if !direct && file.is_none() {
+        return Ok(());
+    }
     let mut video = if direct {
         Some(desktop_video::Video::open(
             sound.as_deref().context("Missing video")?,
@@ -156,6 +167,9 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
     } else {
         None
     };
+    if commands.is_finished() {
+        return Ok(());
+    }
     native::register()?;
     let mut image = Image::new()?;
     let mut audio: Option<audio::Audio> = None;

@@ -257,10 +257,6 @@ impl Player {
     }
     pub fn prepare_keep(&mut self, paused: bool) -> Result<()> {
         self.check()?;
-        ensure!(
-            self.direct || (!self.preparing() && self.path.is_file()),
-            "壁纸仍在生成播放缓存，请稍后再保留引擎"
-        );
         self.handoff = Some(
             self.session
                 .prepare(self.fingerprint, self.direct, paused)?,
@@ -275,17 +271,28 @@ impl Player {
     pub fn pending_keep(&self) -> bool {
         self.handoff.is_some()
     }
-    pub fn try_keep(&mut self) -> Result<bool> {
+    pub fn keep_ready(&mut self) -> Result<bool> {
         let Some(handoff) = &self.handoff else {
             return Ok(false);
         };
-        if !handoff.ready()? {
+        // A partially written stream cannot loop without the manager. Keep
+        // pumping frames until the encoder has flushed and renamed its file.
+        if !handoff.ready()?
+            || self.preparing()
+            || self.worker.as_ref().is_some_and(|w| !w.is_finished())
+        {
             return Ok(false);
         }
+        self.check()?;
+        ensure!(self.direct || self.path.is_file(), "播放缓存不可用");
+        Ok(true)
+    }
+    pub fn commit_keep(&mut self) -> Result<()> {
+        let handoff = self.handoff.as_ref().context("壁纸引擎连接已失效")?;
         self.session.commit(handoff, self.path.parent().unwrap())?;
         self.detached = true;
         self.handoff = None;
-        Ok(true)
+        Ok(())
     }
     pub fn frame(&mut self, g: &Gpu, bg: &Background) -> Result<()> {
         let Some(tx) = &self.channel else {

@@ -364,6 +364,7 @@ pub struct Model<'a> {
     pub active: Option<&'a str>,
     pub paused: bool,
     pub local: bool,
+    pub keeping: bool,
     pub hidden: bool,
     pub engine: bool,
     pub acrylic: bool,
@@ -2479,13 +2480,21 @@ impl Painter<'_, '_> {
             "exit" => {
                 self.label(
                     [x + 24., y + 63., w - 48., 25.],
-                    "要同时结束动态壁纸引擎吗？",
+                    if self.m.keeping {
+                        "正在准备保留壁纸引擎…"
+                    } else {
+                        "要同时结束动态壁纸引擎吗？"
+                    },
                     16,
                     1,
                 );
                 self.soft(
                     [x + 24., y + 91., w - 48., 24.],
-                    "保留后，壁纸会继续运行。重新打开 StarDesk 即可管理。",
+                    if self.m.keeping {
+                        "播放缓存写完后会自动退出，也可以取消或同时结束。"
+                    } else {
+                        "保留后，壁纸会继续运行。重新打开 StarDesk 即可管理。"
+                    },
                 );
                 let remember = [x + 24., y + 126., w - 48., 39.];
                 self.g.fill(remember, 12., WHITE, 0.06);
@@ -2498,7 +2507,11 @@ impl Painter<'_, '_> {
                     [x + w - 278., y + 185., 120., 38.],
                     "exitChoice",
                     "keep",
-                    "保留引擎",
+                    if self.m.keeping {
+                        "准备中…"
+                    } else {
+                        "保留引擎"
+                    },
                     false,
                 );
                 self.pill(

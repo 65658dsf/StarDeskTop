@@ -366,6 +366,7 @@ fn compositor_roundtrip(d: &mut Desk) -> Result<()> {
     d.walls.pop();
     d.panel.toast = None;
     let model = view::Model {
+        keeping: false,
         accent: None,
         autostart: &d.autostart,
         updates: &d.updates,
@@ -1654,6 +1655,26 @@ fn exit_ui_roundtrip() -> Result<()> {
     let quit = |d: &mut Desk| d.handle(h, serde_json::json!({"cmd":"quit"}));
     ensure!(!quit(&mut d)? && d.panel.modal.is_none());
     println!("isolated exit test {}", d.data.display());
+    // Keep immediately, while the image encoder may still own the .part file.
+    let still = d
+        .walls
+        .iter()
+        .find(|w| w.id == "moon")
+        .context("内置图片缺失")?
+        .clone();
+    d.apply(&still.id)?;
+    let first = d.player.as_ref().unwrap().id();
+    ensure!(d.request_exit(ExitBehavior::Keep)?);
+    let started = Instant::now();
+    while d.pump()? {
+        ensure!(started.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(4));
+    }
+    d.player = None;
+    d.play_local(&still)?;
+    ensure!(d.player.as_ref().unwrap().id() == first);
+    println!("retained cached image {first} in {:?}", started.elapsed());
+    d.reset()?;
     let wall = d
         .walls
         .iter()
@@ -1703,6 +1724,13 @@ fn exit_ui_roundtrip() -> Result<()> {
     pump(&mut d, 120)?;
     click(&mut d, "exitRemember", "")?;
     click(&mut d, "exitChoice", "keep")?;
+    d.dismiss_dialog();
+    ensure!(!d.player.as_ref().unwrap().pending_keep());
+    ensure!(Config::read(&d.data)?.exit_behavior == ExitBehavior::Ask);
+    ensure!(quit(&mut d)?);
+    pump(&mut d, 100)?;
+    click(&mut d, "exitRemember", "")?;
+    click(&mut d, "exitChoice", "keep")?;
     for attempt in 0..2 {
         if attempt == 1 {
             ensure!(quit(&mut d)? && d.panel.modal.is_none());
@@ -1719,10 +1747,7 @@ fn exit_ui_roundtrip() -> Result<()> {
         println!("handoff #{} {:?}", attempt + 1, start.elapsed());
         d.panel.modal = None;
         d.player = None;
-        let before = bytes_read(pid)?;
-        std::thread::sleep(Duration::from_millis(850));
-        let delta = bytes_read(pid)? - before;
-        println!("unmanaged engine {pid} read {delta} bytes");
+        std::thread::sleep(Duration::from_millis(400));
         ensure!(Config::read(&d.data)?.exit_behavior == ExitBehavior::Keep);
         d.play_local(&wall)?;
         ensure!(d.player.as_ref().unwrap().id() == pid);
