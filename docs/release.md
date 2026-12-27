@@ -30,6 +30,12 @@ git push origin "v$version"
 
 > OpenList「设置 → 其他」中的管理令牌可访问全站。优先使用目录受限的发布账号。请勿把任何密钥写进代码、客户端或发布包。
 
+### 下载加速与上传超时
+
+客户端仍通过 OpenList 获取文件。挂载的「自定义主机」指向 `https://oss-ap-gz.xzncraft.cn`，由 EdgeOne 从广州 COS 分发文件。OpenList 路径 `/xzn/StarDesktop/` 对应桶内的 `/StarDesktop/`。上传继续使用原有 COS 端点。
+
+如果上传进度到达 100% 后提示 554，先刷新目录并核对文件大小和 SHA-256。文件可能已写入，只有应答超时。EdgeOne 对 `oss.xzncraft.cn` 的 `/api/fs/put`、`/api/fs/form` 和分片上传的 `init`、`chunk`、`complete` 接口单独设置 120 秒 HTTP 应答超时。工作流会在上传后通过访客入口校验内容。
+
 ## 补传或手动维护
 
 没有配置 OpenList 密钥时，工作流仍会发布 GitHub 正式版。补齐密钥后进入 [Actions → Release](https://github.com/65658dsf/StarDeskTop/actions/workflows/release.yml)，选择 **Run workflow**，分支选 **main**，保持两项测试选项均未勾选。这次运行只同步 GitHub 最新正式版。工作流会通过访客下载路径读回每份文件并比较 SHA-256。

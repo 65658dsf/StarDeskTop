@@ -22,15 +22,20 @@ struct Asset {
 
 impl Catalog {
     fn open(&self, asset: &Asset, route: Route) -> Result<net::Response> {
+        let timeout = if asset.size > 4 * 1024 * 1024 {
+            45000
+        } else {
+            20000
+        };
         match route {
             Route::Mainland => {
                 let path = format!("{}/{}/{}", FOLDERS[0], self.folder, asset.path);
                 let name = asset.path.rsplit('/').next().unwrap();
-                open_mirror(&path, name, 15000)?.context("默认壁纸尚未同步")
+                open_mirror(&path, name, timeout)?.context("默认壁纸尚未同步")
             }
             Route::GitHub => {
                 let path = format!("/{REPO}/{}/ui/{}", self.revision, asset.path);
-                net::request("raw.githubusercontent.com", &path, None, 15000)
+                net::request("raw.githubusercontent.com", &path, None, timeout)
             }
         }
     }
@@ -91,40 +96,47 @@ pub fn first_use(root: &Path) -> bool {
     File::create_new(marker).is_ok() && !root.exists()
 }
 
+// Retry a transient failure once, requesting a fresh link. A slow offline first
+// request should not leave the installer waiting for another round of timeouts.
+fn fetch_one(
+    routes: &[Route],
+    had_progress: bool,
+    mut fetch: impl FnMut(Route) -> Result<()>,
+) -> Result<()> {
+    let start = Instant::now();
+    let mut last = anyhow::anyhow!("没有可用的壁纸下载源");
+    for round in 0..2 {
+        if round > 0 {
+            if !had_progress && start.elapsed() >= Duration::from_secs(12) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(800));
+        }
+        for &route in routes {
+            match fetch(route) {
+                Ok(()) => return Ok(()),
+                Err(error) => last = error,
+            }
+        }
+    }
+    Err(last)
+}
+
 pub fn download(root: &Path, source: UpdateSource, mut on_file: impl FnMut()) -> Result<usize> {
     let catalog: Catalog = serde_json::from_str(stardesk_core::MEDIA)?;
-    let mut routes = match source {
-        UpdateSource::Auto => vec![Route::Mainland, Route::GitHub],
-        UpdateSource::Mainland => vec![Route::Mainland],
-        UpdateSource::GitHub => vec![Route::GitHub],
-    };
+    let routes = Route::routes(source, || true);
     let mut added = 0;
     for item in &catalog.files {
         let target = root.join(&item.path);
         if target.is_file() {
             continue;
         }
-        // Stop after the first fully failed file so an offline installation
-        // doesn't have to wait for seven rounds of timeouts.
-        let mut last = None;
-        for (index, route) in routes.iter().enumerate() {
-            match catalog
-                .open(item, *route)
-                .and_then(|input| save(input, &target, item))
-            {
-                Ok(()) => {
-                    routes.swap(0, index);
-                    added += 1;
-                    on_file();
-                    last = None;
-                    break;
-                }
-                Err(e) => last = Some(e),
-            }
-        }
-        if let Some(e) = last {
-            return Err(e);
-        }
+        fetch_one(routes, added != 0, |route| {
+            save(catalog.open(item, route)?, &target, item)
+        })
+        .with_context(|| format!("下载默认壁纸失败 {}", item.path))?;
+        added += 1;
+        on_file();
     }
     Ok(added)
 }
@@ -142,6 +154,22 @@ pub fn installer() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn retries_only_the_selected_sources_after_a_failed_file() -> Result<()> {
+        use Route::*;
+        let mut attempts = Vec::new();
+        fetch_one(&[Mainland, GitHub], true, |route| {
+            attempts.push(route);
+            ensure!(attempts.len() == 3, "temporary failure");
+            Ok(())
+        })?;
+        assert_eq!(attempts, [Mainland, GitHub, Mainland]);
+        fetch_one(&[GitHub], false, |route| {
+            assert_eq!(route, GitHub);
+            Ok(())
+        })
+    }
+
     #[test]
     #[ignore = "downloads and verifies all default assets from the public mirror"]
     fn live_default_media() -> Result<()> {

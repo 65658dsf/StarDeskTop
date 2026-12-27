@@ -79,18 +79,23 @@ final class Updates: ObservableObject {
         let root = folder.appendingPathComponent("Default")
         let missing = catalog.files.filter { !fm.fileExists(atPath: root.appendingPathComponent($0.path).path) }
         if missing.isEmpty { return 0 }
-        var order: [Bool]
+        let order: [Bool]
         switch UserDefaults.standard.string(forKey: "downloadSource") {
         case "中国大陆": order = [true]
         case "GitHub": order = [false]
         default: order = [true, false]
         }
-        for item in missing {
+        for (index, item) in missing.enumerated() {
             let target = root.appendingPathComponent(item.path)
             let dir = target.deletingLastPathComponent()
             try fm.createDirectory(at: dir, withIntermediateDirectories: true)
             var saved = false
-            for (idx, mainland) in order.enumerated() {
+            let start = ProcessInfo.processInfo.systemUptime
+            for (attempt, mainland) in (order + order).enumerated() {
+                if attempt == order.count {
+                    if index == 0 && ProcessInfo.processInfo.systemUptime - start >= 12 { break }
+                    try await Task.sleep(nanoseconds: 800_000_000)
+                }
                 do {
                     let url: URL
                     if mainland {
@@ -98,7 +103,8 @@ final class Updates: ObservableObject {
                     } else {
                         url = URL(string: "https://raw.githubusercontent.com/65658dsf/StarDeskTop/\(catalog.revision)/ui/\(item.path)")!
                     }
-                    let (temp,response) = try await session.download(for: URLRequest(url: url, timeoutInterval: 15))
+                    let timeout: TimeInterval = item.size > 4 * 1024 * 1024 ? 45 : 20
+                    let (temp,response) = try await session.download(for: URLRequest(url: url, timeoutInterval: timeout))
                     defer { try? fm.removeItem(at: temp) }
                     guard (response as? HTTPURLResponse)?.statusCode == 200 else { continue }
                     try await Task.detached(priority: .utility) {
@@ -108,7 +114,6 @@ final class Updates: ObservableObject {
                         try Self.verify(staged, size: item.size, digest: item.sha256)
                         try fm.moveItem(at: staged, to: target)
                     }.value
-                    if idx != 0 { order.swapAt(0, idx) }
                     saved = true
                     onFile()
                     break

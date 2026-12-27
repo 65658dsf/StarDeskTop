@@ -9,7 +9,7 @@ function Send-OpenListArchive([IO.FileInfo]$File, [hashtable]$UploadHeaders) {
     $init['X-File-Size'] = [string]$File.Length
     $init['X-Chunk-Size'] = [string](4MB)
     $init['X-File-Sha256'] = (Get-FileHash -LiteralPath $File.FullName).Hash.ToLowerInvariant()
-    $reply = Invoke-RestMethod -Method Post -Uri "$endpoint/init" -Headers $init -ContentType 'application/octet-stream' -MaximumRedirection 0 -TimeoutSec 30
+    $reply = Invoke-RestMethod -Method Post -Uri "$endpoint/init" -Headers $init -ContentType 'application/octet-stream' -MaximumRedirection 0 -TimeoutSec 150
     $session = $reply.data
     $chunkSize = [int]$session.chunk_size
     if ($reply.code -ne 200 -or !$session.upload_id -or $session.size -ne $File.Length -or
@@ -32,7 +32,7 @@ function Send-OpenListArchive([IO.FileInfo]$File, [hashtable]$UploadHeaders) {
                 # Chunk indices are idempotent, including after an edge timeout.
                 $reply = $null
                 try {
-                    $reply = Invoke-RestMethod -Method Put -Uri "$endpoint/chunk" -Headers $part -ContentType 'application/octet-stream' -Body $bytes -MaximumRedirection 0 -TimeoutSec 90
+                    $reply = Invoke-RestMethod -Method Put -Uri "$endpoint/chunk" -Headers $part -ContentType 'application/octet-stream' -Body $bytes -MaximumRedirection 0 -TimeoutSec 150
                     $code = [int]$reply.code
                 } catch {
                     $code = [int]$_.Exception.Response.StatusCode
@@ -68,7 +68,7 @@ function Send-OpenListArchive([IO.FileInfo]$File, [hashtable]$UploadHeaders) {
         Start-Sleep -Seconds 3
     } while ($true)
     $part.Remove('X-Chunk-Index')
-    $reply = Invoke-RestMethod -Method Post -Uri "$endpoint/complete" -Headers $part -MaximumRedirection 0 -TimeoutSec 30
+    $reply = Invoke-RestMethod -Method Post -Uri "$endpoint/complete" -Headers $part -MaximumRedirection 0 -TimeoutSec 150
     if ($reply.code -ne 200) { throw "OpenList multipart completion failed (code $($reply.code))." }
 }
 
@@ -133,8 +133,15 @@ function Publish-File([string]$name) {
             }
         }
     } else {
-        $result = Invoke-RestMethod -Uri "$origin/api/fs/put" -Method Put -Headers $headers -MaximumRedirection 0 -TimeoutSec 90 -InFile $file.FullName -ContentType 'application/octet-stream'
-        if ($result.code -ne 200) { throw "OpenList upload failed for $name with code $($result.code)." }
+        try {
+            $result = Invoke-RestMethod -Uri "$origin/api/fs/put" -Method Put -Headers $headers -MaximumRedirection 0 -TimeoutSec 150 -InFile $file.FullName -ContentType 'application/octet-stream'
+            if ($result.code -ne 200) { throw "OpenList upload failed for $name with code $($result.code)." }
+        } catch {
+            if ([int]$_.Exception.Response.StatusCode -notin 504,524,554) { throw }
+            # A timed-out response can still leave a finished COS object. Only
+            # advance after the same public hash verification as a normal PUT.
+            Write-Warning "Timed out waiting for $name. Checking the public copy."
+        }
     }
     Confirm-PublicFile "$folder/$name" $file
     Write-Output "Verified $folder/$name"
