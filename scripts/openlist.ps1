@@ -1,5 +1,5 @@
-function Invoke-OpenListPost([string]$Endpoint, [hashtable]$Data) {
-    Invoke-RestMethod -Uri "$origin/api/$Endpoint" -Method Post -MaximumRedirection 0 -TimeoutSec 30 -ContentType 'application/json; charset=utf-8' -Body ($Data | ConvertTo-Json -Compress)
+function Invoke-OpenListPost([string]$Endpoint, [hashtable]$Data, [hashtable]$RequestHeaders = @{}) {
+    Invoke-RestMethod -Uri "$origin/api/$Endpoint" -Headers $RequestHeaders -Method Post -MaximumRedirection 0 -TimeoutSec 30 -ContentType 'application/json; charset=utf-8' -Body ($Data | ConvertTo-Json -Compress)
 }
 
 function Send-OpenListArchive([IO.FileInfo]$File, [hashtable]$UploadHeaders) {
@@ -100,14 +100,15 @@ function Confirm-PublicFile([string]$Path, [IO.FileInfo]$File) {
     throw "The public mirror could not verify $Path."
 }
 
-function Publish-File([string]$name) {
+function Publish-File([string]$name, [string]$prefix = '') {
     $file = Get-Item -LiteralPath (Join-Path $dist $name)
+    $name = "$prefix$name"
     $uploadPath = if ($base) { "/$name" } else { "$folder/$name" }
     $headers = @{
         Authorization = $token
         'File-Path' = [uri]::EscapeDataString($uploadPath)
         'As-Task' = 'false'
-        Overwrite = 'true'
+        Overwrite = if ($prefix) { 'false' } else { 'true' }
     }
     if ($file.Length -gt 4MB) {
         # Init resumes a receiving session with matching hashes. OpenList

@@ -1,0 +1,41 @@
+{
+  "folder": "Wallpapers/v1",
+  "revision": "e6024438f6bab1883e691a9747a598f436a8086c",
+  "files": [
+    {
+      "path": "images/aurora.png",
+      "size": 2323513,
+      "sha256": "b0fa52834b7eea855c93183cdff0e7c79094b2193931ba211b35b5fdc7e2d4db"
+    },
+    {
+      "path": "images/city.png",
+      "size": 3101928,
+      "sha256": "9e34f8e665349e10e24be79a844f4d1005c6759322297437a21c8f533fc09855"
+    },
+    {
+      "path": "images/moon.png",
+      "size": 2378292,
+      "sha256": "222aa7521fc533f40022b389206d22f6e2b8deb3c33b78e6e5822a43e3d69eeb"
+    },
+    {
+      "path": "images/sand.png",
+      "size": 1887631,
+      "sha256": "6fdf1b71a1cff77d1c280c813538f9fd8c7bf32f150f83a54cbe5f7ecd86438f"
+    },
+    {
+      "path": "images/wind.png",
+      "size": 2548710,
+      "sha256": "cafb330cb6ba63bfc0293329a4f2515df64926d98316808c03919ee0205805bb"
+    },
+    {
+      "path": "videos/ningning-bridal.jpg",
+      "size": 193608,
+      "sha256": "97b19ab2d6c8b523a50778a2ef8cb6ba6ba55022aecde9ad44b1f0a6c88573d8"
+    },
+    {
+      "path": "videos/ningning-bridal.mp4",
+      "size": 37550234,
+      "sha256": "b6224c9b18a40181685c0ff54b67c283b15007cec794e7194a3ae5c8f9011aa5"
+    }
+  ]
+}
