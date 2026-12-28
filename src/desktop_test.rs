@@ -1,6 +1,7 @@
 //! Opt in on Windows. Uses an isolated profile and never sends commands to Wallpaper Engine.
 use super::*;
 mod outputs_test;
+pub(crate) mod preview_perf;
 mod review_test;
 pub(crate) use outputs_test::engine_command;
 struct HiddenParent;
@@ -459,7 +460,13 @@ fn check_page_frames(d: &mut Desk, search: gpu::Rect) -> Result<()> {
     d.panel.navigate(1, start);
     for ms in [0, 38, 64, 80, 117, 180, 221, 260] {
         d.panel.advance(start + Duration::from_millis(ms));
-        view::draw(&mut d.gpu, &d.main, &mut d.panel, &model, &d.fallback)?;
+        ensure!(d.main.frame(&mut d.gpu, false, |g, s| view::draw(
+            g,
+            s,
+            &mut d.panel,
+            &model,
+            &d.fallback
+        ))?);
         let p = d.gpu.readback(&d.main.texture()?, 0)?;
         let holes = p
             .bytes
@@ -504,7 +511,13 @@ fn check_page_frames(d: &mut Desk, search: gpu::Rect) -> Result<()> {
     let mut margin = None;
     for ms in [0, 20, 40, 60, 80, 240] {
         d.panel.advance(start + Duration::from_millis(ms));
-        view::draw(&mut d.gpu, &d.main, &mut d.panel, &model, &d.fallback)?;
+        ensure!(d.main.frame(&mut d.gpu, false, |g, s| view::draw(
+            g,
+            s,
+            &mut d.panel,
+            &model,
+            &d.fallback
+        ))?);
         let p = d.gpu.readback(&d.main.texture()?, 0)?;
         // A whole-page average masks the flash in uncovered wallpaper.
         let pixel = p.bytes.as_chunks::<4>().0[(p.h / 2 * p.w + p.w - 3) as usize];
@@ -606,7 +619,7 @@ fn media_outputs_roundtrip() -> Result<()> {
             let delay = bg
                 .frame_delay(Instant::now())
                 .context("missing animation delay")?;
-            std::thread::sleep(Duration::from_millis(delay.into()));
+            std::thread::sleep(delay);
         }
     }
     println!("GIF 160ms loop needed {polls} waits");

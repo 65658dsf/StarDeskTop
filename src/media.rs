@@ -28,6 +28,7 @@ struct Video {
     start: Option<Instant>,
     target: (u32, u32),
     next_color: Instant,
+    pending_color: Option<gpu::Readback>,
     next_sample: Option<Instant>,
     paused: Option<Instant>,
     position: u32,
@@ -49,7 +50,8 @@ impl Video {
         )
     }
     fn open(g: &Gpu, source: &VideoSource) -> Result<Self> {
-        let decoder = Decoder::open(&g.device, &source.path, source.scene)?;
+        let mut decoder = Decoder::open(&g.device, &source.path, source.scene)?;
+        decoder.interactive = !source.compatible;
         let target = Self::target(decoder.size, source);
 
         Ok(Self {
@@ -57,6 +59,7 @@ impl Video {
             start: None,
             target,
             next_color: Instant::now(),
+            pending_color: None,
             next_sample: None,
             paused: None,
             position: 0,
@@ -100,14 +103,19 @@ impl Video {
             *texture = Texture::new(g, target.0, target.1)?;
         }
         self.decoder.planes.convert(g, texture)?;
+        // Mapping a copy issued this frame would flush the GPU. Sample a
+        // tiny mip asynchronously and keep the current tint while it's busy.
+        if let Some(copy) = self.pending_color.take() {
+            match copy.pixels(g, false) {
+                Ok(Some(p)) => texture.tone = p.tone(),
+                Ok(None) => self.pending_color = Some(copy),
+                Err(_) => {}
+            }
+        }
         if Instant::now() >= self.next_color {
             self.next_color = Instant::now() + Duration::from_secs(3);
-            if let Ok(p) = g.readback(
-                &texture.tex,
-                texture.w.max(texture.h).ilog2().saturating_sub(4),
-            ) {
-                texture.tone = p.tone();
-            }
+            let level = texture.w.max(texture.h).ilog2().saturating_sub(4);
+            self.pending_color = g.copy_for_readback(&texture.tex, level).ok();
         }
 
         Ok(true)
@@ -235,6 +243,7 @@ impl Background {
             let (w, h) = v.decoder.size;
             let k = gpu::pixel_scale(w, h, 396)?;
             bg.fps = 15;
+            v.decoder.interactive = false;
             v.target = (
                 ((w as f32 * k).round() as u32).max(1),
                 ((h as f32 * k).round() as u32).max(1),
@@ -291,6 +300,7 @@ impl Background {
             source.compatible = true;
             if let Some(v) = &mut self.video {
                 v.target = Video::target(v.decoder.size, source);
+                v.decoder.interactive = false;
             }
         }
         if let Some(v) = &mut self.video {
@@ -334,7 +344,7 @@ impl Background {
     }
     /// Time until the next sample is due. Window messages wake the manager
     /// immediately, so a long frame never blocks input or a policy change.
-    pub fn frame_delay(&self, now: Instant) -> Option<u32> {
+    pub fn frame_delay(&self, now: Instant) -> Option<Duration> {
         if !self.animated() {
             return None;
         }
@@ -343,9 +353,9 @@ impl Background {
             .as_ref()
             .map(|f| f.next)
             .or_else(|| self.video.as_ref().and_then(|v| v.next_sample));
-        Some(due.map_or(1, |at| {
-            at.saturating_duration_since(now).as_millis().clamp(1, 500) as u32
-        }))
+        // No pending sample means we have just consumed the previous one.
+        // Read ahead immediately. The decoder then supplies its exact PTS.
+        Some(due.unwrap_or(now).saturating_duration_since(now))
     }
     pub fn update(&mut self, g: &Gpu) -> Result<bool> {
         if self.paused {

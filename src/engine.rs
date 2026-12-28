@@ -9,6 +9,7 @@ mod engine_control;
 mod engine_main;
 #[cfg(test)]
 mod engine_test;
+mod frame_clock;
 mod memory;
 #[allow(dead_code)]
 mod mpkg;

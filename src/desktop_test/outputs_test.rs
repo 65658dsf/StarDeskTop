@@ -213,6 +213,15 @@ fn outputs_roundtrip() -> Result<()> {
     d.cfg.studio.playlist.mode = config::Rotation::Sequence;
     d.cfg.studio.playlist.minutes = 1;
     d.scheduler.last = Some(Instant::now() - Duration::from_secs(61));
+    // The virtual engines read the test power file. Drive the manager's
+    // matching state here too, independent of the real foreground window.
+    d.outputs.sensor.current = display::Conditions {
+        fullscreen: true,
+        ..Default::default()
+    };
+    d.run_schedule()?;
+    ensure!(d.cfg.current.as_ref() == Some(&gifid));
+    d.outputs.sensor.current = display::Conditions::default();
     d.run_schedule()?;
     ensure!(d.cfg.current.as_deref() == Some("wind"));
     d.quick("next")?;

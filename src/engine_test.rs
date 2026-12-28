@@ -12,7 +12,12 @@ use windows::{
 };
 
 pub fn virtual_screens() -> Vec<Display> {
-    [("landscape", 0, 800, 450), ("portrait", -300, 0, 520)]
+    let main = if std::env::var_os("STARDESK_PERF_DESKTOP").is_some() {
+        ("landscape", 0, 2560, 1600)
+    } else {
+        ("landscape", 0, 800, 450)
+    };
+    [main, ("portrait", -300, 0, 520)]
         .into_iter()
         .map(|(name, left, right, bottom)| Display {
             id: name.into(),
@@ -31,11 +36,23 @@ pub fn virtual_screens() -> Vec<Display> {
 thread_local! {
     static DIR: PathBuf = PathBuf::from(std::env::var_os("STARDESK_TEST_DIR").unwrap());
     static PREVIOUS: RefCell<String> = const {RefCell::new(String::new())};
+    static PRESENTS: RefCell<Option<Vec<std::time::Instant>>> = RefCell::new(
+        std::env::var_os("STARDESK_PERF_DESKTOP").map(|_|Vec::new()));
     static TIMELINE: RefCell<(u128,u32)> = const {RefCell::new((0,0))};
 }
 pub fn note_frame(time: std::time::Duration) -> Result<()> {
     TIMELINE.with_borrow_mut(|state| {
         let position = time.as_millis();
+        PRESENTS.with_borrow_mut(|times| -> Result<()> {
+            let Some(frames) = times else { return Ok(()) };
+            if state.0 > position && frames.len() > 1 {
+                let stats = crate::desktop_test::preview_perf::stats(frames);
+                DIR.with(|dir| fs::write(dir.join("desktop-timing"), stats))?;
+                frames.clear();
+            }
+            frames.push(std::time::Instant::now());
+            Ok(())
+        })?;
         if state.0 > position {
             let file = format!("loop-{}", std::process::id());
             DIR.with(|dir| fs::write(dir.join(file), format!("{} {}", state.0, state.1)))?;

@@ -53,7 +53,9 @@ impl Video {
             let _ = ctx
                 .cast::<ID3D11Multithread>()?
                 .SetMultithreadProtected(true);
-            device.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
+            // Allow the next frame while the compositor finishes the prior
+            // one. Mirrored displays share this device and submit in turn.
+            device.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(2)?;
             let decoder = Decoder::open(&device, path, None)?;
             let mut vertex = None;
             device.CreateVertexShader(

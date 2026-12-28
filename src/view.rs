@@ -10,6 +10,7 @@ use crate::{
 };
 use anyhow::Result;
 mod board;
+mod meter;
 mod review;
 mod status;
 mod studio;
@@ -171,6 +172,7 @@ pub struct Ui {
     pub manual_pause: bool,
     pub new_group: String,
     pub frame_time: Instant,
+    pub meter: Option<meter::FrameMeter>,
 }
 impl Ui {
     pub fn new() -> Self {
@@ -222,6 +224,7 @@ impl Ui {
             manual_pause: false,
             new_group: String::new(),
             frame_time: Instant::now(),
+            meter: None,
         }
     }
     pub fn jump(&mut self, page: usize) {
@@ -884,6 +887,27 @@ pub fn draw(g: &mut Gpu, s: &Screen, u: &mut Ui, m: &Model, b: &Background) -> R
             } else {
                 p.g.text(inset(r, 9.), &e.title, 12, 0, WHITE, 1.);
             }
+        }
+    }
+    if let Some(meter) = &p.u.meter {
+        if library(page) && p.u.modal.is_none() {
+            let label = if b.still() {
+                "静态壁纸   ·   窗口按需刷新"
+            } else if !b.animated() {
+                "预览已暂停   ·   窗口按需刷新"
+            } else {
+                meter.label(&b.id)
+            };
+            let width = if label.contains("FPS") { 316. } else { 216. };
+            let x = if p.u.full {
+                (l.w - width) / 2.
+            } else {
+                l.x + 4.
+            };
+            let area = [x, if p.u.full { 18. } else { l.header }, width, 32.];
+            p.g.fill(area, 16., DARK, 0.86);
+            p.g.border(area, 16., WHITE, 0.24);
+            p.g.text(area, label, 12, 2, WHITE, 1.);
         }
     }
     if let Some((text, time)) = &p.u.toast {

@@ -246,6 +246,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_DWMCOMPOSITIONCHANGED if main => event(h, json!({"cmd":"display"})),
+        WM_EXITSIZEMOVE if main => event(h, json!({"cmd":"refreshRate"})),
         WM_ACTIVATE if main && w.0 as u16 != WA_INACTIVE as u16 => {
             event(h, json!({"cmd":"active"}))
         }
@@ -362,6 +363,32 @@ pub fn unregister_test_class() -> Result<()> {
     EVENTS.with(|q| q.borrow_mut().clear());
     Ok(())
 }
+/// Query the manager's monitor only when it moves or the display mode changes.
+pub fn motion_interval(hwnd: HWND) -> std::time::Duration {
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+    let mut mode = DEVMODEW {
+        dmSize: size_of::<DEVMODEW>() as u16,
+        ..Default::default()
+    };
+    let rate = unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &mut info.monitorInfo).as_bool()
+            && EnumDisplaySettingsW(
+                PCWSTR(info.szDevice.as_ptr()),
+                ENUM_CURRENT_SETTINGS,
+                &mut mode,
+            )
+            .as_bool()
+        {
+            mode.dmDisplayFrequency.clamp(60, 240)
+        } else {
+            60
+        }
+    };
+    std::time::Duration::from_secs_f64(1. / f64::from(rate))
+}
+
 pub fn main_window() -> Result<HWND> {
     register()?;
     unsafe {

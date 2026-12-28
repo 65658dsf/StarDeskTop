@@ -205,8 +205,21 @@ impl Layers {
 }
 fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
-    let commands =
-        std::thread::spawn(move || engine_control::listen(Box::new(io::stdin().lock()), tx));
+    let clock = crate::frame_clock::FrameClock::new();
+    let thread = unsafe { windows::Win32::System::Threading::GetCurrentThreadId() };
+    let commands = std::thread::spawn(move || {
+        engine_control::listen(Box::new(io::stdin().lock()), |code| {
+            if tx.send(code).is_err() {
+                return false;
+            }
+            // Signal the same message queue as the playback timer. Commands
+            // still travel exclusively through the private channel.
+            unsafe {
+                let _ = PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0));
+            }
+            true
+        })
+    });
     let mut file = if direct {
         None
     } else {
@@ -305,6 +318,7 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                 }
             }
             if let Some(v) = &mut video {
+                let decoding = Instant::now();
                 match v
                     .decoder
                     .advance(&v.ctx, shown.then(|| start.elapsed()), |time| {
@@ -329,7 +343,9 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                         sleep = Duration::ZERO;
                     }
                     video::Update::Skipped => sleep = Duration::ZERO,
-                    video::Update::Wait(delay) => sleep = sleep.min(delay),
+                    video::Update::Wait(delay) => {
+                        sleep = sleep.min(delay.saturating_sub(decoding.elapsed()))
+                    }
                     video::Update::End => {
                         ensure!(shown, "No decodable video frames");
                         limiter = display::Limiter::default();
@@ -396,8 +412,11 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
         if shown {
             crate::engine_test::engine_report(&layers.bounds, paused.is_some(), rate)?;
         }
-        match rx.recv_timeout(sleep) {
-            Ok(b'q') | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        match rx.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => {
+                clock.wait(sleep);
+            }
+            Ok(b'q') | Err(mpsc::TryRecvError::Disconnected) => break,
             Ok(b'p') => manual = true,
             Ok(b'r') => manual = false,
             Ok(code @ b'0'..=b'3') => {

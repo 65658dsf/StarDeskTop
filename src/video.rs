@@ -18,6 +18,10 @@ pub struct Decoder {
     reader: IMFSourceReader,
     pub planes: Planes,
     sample: Option<(IMFSample, Duration)>,
+    // Only interactive previews may discard superseded samples. Exports,
+    // compatibility caches and playback without a clock retain every sample.
+    pub interactive: bool,
+    missed: u8,
     pub size: (u32, u32),
 }
 pub enum Update {
@@ -74,6 +78,8 @@ impl Decoder {
 
                 planes: Planes::new(device, w, h)?,
                 sample: None,
+                interactive: false,
+                missed: 0,
                 size: (w, h),
             })
         }
@@ -81,6 +87,7 @@ impl Decoder {
     pub fn seek(&mut self, time: Duration) -> Result<()> {
         seek(&self.reader, time)?;
         self.sample = None;
+        self.missed = 0;
         Ok(())
     }
     pub fn advance(
@@ -119,6 +126,22 @@ impl Decoder {
             {
                 return Ok(Update::Wait(delay));
             }
+            // Avoid a burst of obsolete presents after a slow window move
+            // or device stall. Preserve long variable-rate frames and force
+            // progress even when decoding itself cannot keep up.
+            let late = elapsed.unwrap_or_default().saturating_sub(time);
+            if self.interactive
+                && late >= Duration::from_millis(33)
+                && self.missed < 6
+                && sample
+                    .GetSampleDuration()
+                    .is_ok_and(|ticks| ticks > 0 && late.as_nanos() >= ticks as u128 * 100)
+            {
+                self.missed += 1;
+                self.sample = None;
+                return Ok(Update::Skipped);
+            }
+            self.missed = 0;
             // The decoder must advance through interdependent video frames.
             // Under a playback cap, skip the texture copy (or CPU upload) for
             // samples which will never be displayed.

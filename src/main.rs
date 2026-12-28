@@ -19,6 +19,7 @@ mod engine_main;
 #[cfg(test)]
 mod engine_test;
 mod file_drop;
+mod frame_clock;
 mod gif_canvas;
 mod gpu;
 mod group_edit;
@@ -170,7 +171,9 @@ struct Desk {
     scheduler: studio::Scheduler,
     ticks: u64,
     cursor: Option<WidgetDrag>,
-    last_widget_frame: Instant,
+    frame_clock: frame_clock::FrameClock,
+    glass_after: Instant,
+    motion_interval: Duration,
     desktop_stamp: Vec<(PathBuf, Option<std::time::SystemTime>)>,
     icons: Option<mpsc::Receiver<Vec<apps::Entry>>>,
     thumbs: Thumbnails,
@@ -302,7 +305,9 @@ impl Desk {
             scheduler: Default::default(),
             ticks: 0,
             cursor: None,
-            last_widget_frame: Instant::now(),
+            frame_clock: frame_clock::FrameClock::new(),
+            glass_after: Instant::now(),
+            motion_interval: native::motion_interval(hwnd),
             desktop_stamp: vec![],
             icons: None,
             thumbs: Thumbnails::new(hwnd, &mut workers),
@@ -796,7 +801,7 @@ impl Desk {
                 );
                 let _ = ShowWindow(
                     v.hwnd,
-                    if self.hidden {
+                    if self.hidden || v.awaiting_first_frame() {
                         SW_HIDE
                     } else {
                         SW_SHOWNOACTIVATE
@@ -2122,7 +2127,9 @@ impl Desk {
                     self.pointer_dirty.insert(h.0 as usize);
                 }
             }
+            "refreshRate" => self.motion_interval = native::motion_interval(main),
             "display" | "taskbar" => {
+                self.motion_interval = native::motion_interval(main);
                 self.screen_change()?;
                 self.main.wake();
                 self.dirty = true;
@@ -2139,7 +2146,6 @@ impl Desk {
                 self.check_startup()?;
                 self.run_schedule()?;
                 self.ticks += 1;
-                self.widget_dirty = true;
                 self.dirty |= self.panel.page == 1 || self.panel.toast.is_some();
                 if self.ticks.is_multiple_of(3) {
                     if self.cfg.auto_scan && self.desktop_stamp != apps::desktop_stamp() {
@@ -2526,6 +2532,7 @@ impl Desk {
     }
 
     fn render(&mut self) -> Result<()> {
+        let frame_start = Instant::now();
         self.collect();
         self.update_library();
         self.update_outputs();
@@ -2535,12 +2542,13 @@ impl Desk {
             self.toast(&e.to_string(), true);
         }
         if self.visible && self.panel.animating() {
-            self.dirty = true;
+            self.dirty |= self.panel.frame_time.elapsed() >= self.motion_interval;
             if self.panel.advance(Instant::now()) {
                 if let Err(e) = self.sync_preview() {
                     self.toast(&e.to_string(), true);
                 }
             }
+            self.dirty |= !self.panel.animating();
         }
         if let Some(p) = &mut self.player {
             if let Err(e) = p.check() {
@@ -2593,7 +2601,10 @@ impl Desk {
                 preview.release_decoder();
             }
             match preview.update(&self.gpu) {
-                Ok(true) => self.dirty = true,
+                Ok(true) => {
+                    self.dirty = true;
+                    changed |= self.live.is_none();
+                }
                 Ok(false) => {}
                 Err(e) => {
                     self.preview = None;
@@ -2676,12 +2687,21 @@ impl Desk {
         };
         if self.last_clock.elapsed() >= Duration::from_secs(1) {
             self.last_clock = Instant::now();
-            self.widget_dirty |= ["clock", "countdown", "pomodoro"]
-                .iter()
-                .any(|k| self.widgets.contains_key(*k));
-            if let Some(card) =
-                custom.filter(|_| self.cfg.custom_layout.iter().any(|t| t.key == "clock"))
-            {
+            for key in ["clock", "calendar", "countdown", "pomodoro"] {
+                if let Some(card) = self
+                    .widgets
+                    .get(key)
+                    .filter(|_| !self.cfg.collapsed.contains(key))
+                {
+                    self.pointer_dirty.insert(card.hwnd.0 as usize);
+                }
+            }
+            if let Some(card) = custom.filter(|_| {
+                self.cfg
+                    .custom_layout
+                    .iter()
+                    .any(|t| matches!(t.key.as_str(), "clock" | "calendar"))
+            }) {
                 self.pointer_dirty.insert(card.hwnd.0 as usize);
             }
             self.dirty |= self.panel.page == 1;
@@ -2694,47 +2714,99 @@ impl Desk {
                 self.dirty = true;
             }
         }
-        if self.cfg.glass
-            && wallpaper.animated()
-            && self.last_widget_frame.elapsed() >= Duration::from_millis(42)
-        {
-            self.widget_dirty = true;
-        }
         let mut presented = false;
         if self.visible && self.dirty {
-            // Keep continuous scrolling paced. Waiting for vertical sync here
-            // stalls input and video decoding during short transitions.
-            let wait = self.panel.animating() && !self.panel.transitioning();
-            presented = self.main.frame(&mut self.gpu, wait, |g, s| {
+            // Pace motion in the interruptible wait below. A blocking v-sync
+            // here would also stall decoder read-ahead and pointer input.
+            presented = self.main.frame(&mut self.gpu, false, |g, s| {
                 view::draw(g, s, &mut self.panel, &model, bg)
             })?;
             if presented {
+                if let Some(meter) = &mut self.panel.meter {
+                    if bg.animated() && view::library(self.panel.page) {
+                        meter.record(Instant::now(), &bg.id, bg.frames);
+                    } else {
+                        meter.reset();
+                    }
+                }
                 if let Some(drops) = &self.main.drops {
                     drops.present(&self.panel.hits[&(self.main.hwnd.0 as usize)]);
                 }
             }
-            self.dirty = !presented || self.panel.animating();
+            self.dirty = !presented;
+        }
+        if !self.visible {
+            if let Some(meter) = &mut self.panel.meter {
+                meter.reset();
+            }
         }
         if !self.hidden {
             let all = std::mem::take(&mut self.widget_dirty);
-            if all {
-                self.last_widget_frame = Instant::now();
-            }
+            // Prime large layouts progressively while previewing. Reveal each
+            // new window just before its first draw, never as a blank card.
+            let initializing = self.widgets.values().any(Screen::awaiting_first_frame);
+            let stagger = initializing
+                && self.visible
+                && wallpaper.animated()
+                && self.widgets.len() > 2
+                && unsafe { IsWindowVisible(self.main.hwnd) }.as_bool();
+            let mut primed = false;
+            // Each layered widget has its own blocking Present. Spread the glass
+            // reflections over new wallpaper frames, oldest first. Changes to
+            // content, interaction and window recovery bypass this budget.
+            let reflection = if !all
+                && !initializing
+                && changed
+                && (!self.visible || presented)
+                && self.cfg.glass
+                && wallpaper.animated()
+                && !self.panel.animating()
+                && self.pointer_dirty.is_empty()
+                && frame_start >= self.glass_after
+                && frame_start.elapsed() < Duration::from_millis(8)
+            {
+                self.widgets
+                    .iter()
+                    .filter(|(key, s)| {
+                        s.retry_delay().is_none()
+                            && s.presented_at
+                                .is_none_or(|at| at.elapsed() >= Duration::from_millis(42))
+                            && self.cfg.studio.style(key).glass != Some(0)
+                    })
+                    .min_by_key(|(_, s)| s.presented_at)
+                    .map(|(_, s)| s.hwnd)
+            } else {
+                None
+            };
             // Explorer may destroy an individual child between two events.
             // Reattach missing children now. The periodic sync also retries
             // if the desktop host itself is still being recreated.
             let mut detached = false;
             self.widgets.retain(|key, s| {
-                if !self.pointer_dirty.remove(&(s.hwnd.0 as usize))
+                let first = s.awaiting_first_frame();
+                if first && stagger && primed {
+                    return true;
+                }
+                if !first
+                    && !self.pointer_dirty.remove(&(s.hwnd.0 as usize))
                     && !all
+                    && reflection != Some(s.hwnd)
                     && s.retry_delay() != Some(0)
                 {
                     return true;
                 }
                 let attached = unsafe { IsWindow(Some(s.hwnd)).as_bool() };
                 detached |= !attached;
+                if first && attached {
+                    primed = true;
+                    unsafe {
+                        let _ = ShowWindow(s.hwnd, SW_SHOWNOACTIVATE);
+                    }
+                }
+                let decorative = reflection == Some(s.hwnd);
+                let started = Instant::now();
                 let valid = attached
-                    && s.frame(&mut self.gpu, false, |g, s| {
+                    && s.frame(&mut self.gpu, decorative, |g, s| {
                         view::widget(g, s, key, &mut self.panel, &model, wallpaper)
                     })
                     .inspect(|presented| {
@@ -2745,6 +2817,13 @@ impl Desk {
                         }
                     })
                     .is_ok();
+                // Some layered-window drivers still block with DO_NOT_WAIT.
+                // Back off reflections after a slow submission, then probe
+                // again. Required paints and the main preview never wait here.
+                if decorative {
+                    let over = started.elapsed().saturating_sub(Duration::from_millis(6));
+                    self.glass_after = Instant::now() + (over * 16).min(Duration::from_millis(500));
+                }
                 if !valid {
                     self.panel.hits.remove(&(s.hwnd.0 as usize));
                 }
@@ -2763,6 +2842,20 @@ impl Desk {
         }
         Ok(())
     }
+    fn meter_key(&mut self, msg: &MSG) -> bool {
+        if msg.hwnd != self.main.hwnd
+            || !view::library(self.panel.page)
+            || self.panel.modal.is_some()
+            || self.editor.is_some()
+        {
+            return false;
+        }
+        if msg.lParam.0 & (1 << 30) == 0 {
+            self.panel.meter = self.panel.meter.is_none().then(Default::default);
+            self.dirty = true;
+        }
+        true
+    }
     fn key(&mut self, msg: &MSG) -> Result<bool> {
         if self.review_key(msg)? {
             return Ok(true);
@@ -2771,6 +2864,13 @@ impl Desk {
             return Ok(false);
         }
         let key = msg.wParam.0 as u16;
+        if key == VK_F3.0
+            && [VK_CONTROL, VK_SHIFT, VK_MENU, VK_LWIN, VK_RWIN]
+                .iter()
+                .all(|k| unsafe { GetKeyState(k.0 as i32) } >= 0)
+        {
+            return Ok(self.meter_key(msg));
+        }
         if let Some(editor) = &self.group_editor {
             if msg.hwnd == editor.input.hwnd || msg.hwnd == editor.screen.hwnd {
                 if key == VK_ESCAPE.0 || key == VK_RETURN.0 {
@@ -2974,52 +3074,65 @@ impl Desk {
         }
         Ok(())
     }
-    fn run(&mut self) -> Result<()> {
-        while self.pump()? {
-            let now = Instant::now();
-            let mut delay = self
-                .live
-                .iter()
-                .chain(&self.preview)
-                .chain(self.outputs.feeds())
-                .filter_map(|b| b.frame_delay(now))
-                .min()
-                .unwrap_or(500);
-            if let Some(due) = self.note_due {
-                delay =
-                    delay.min(due.saturating_duration_since(now).as_millis().clamp(1, 500) as u32);
-            }
-            if self
-                .player
-                .as_ref()
-                .is_some_and(player::Player::pending_keep)
-            {
-                delay = delay.min(8);
-            }
-            if let Some(ms) = self.hover_delay() {
-                delay = delay.min(ms);
-            }
-            if self.visible && self.dirty {
-                delay = delay.min(self.main.retry_delay().unwrap_or(0));
-            }
-            if let Some(press) = &self.panel.icon_press {
-                delay = delay.min(press.delay());
-            }
-            if let Some(ms) = self
-                .group_editor
-                .as_ref()
-                .and_then(|e| e.screen.retry_delay())
-            {
-                delay = delay.min(ms);
-            }
-            if !self.hidden {
-                if let Some(retry) = self.widgets.values().filter_map(Screen::retry_delay).min() {
+    fn wait_for_frame(&mut self) {
+        let now = Instant::now();
+        let mut delay = 500;
+        if let Some(due) = self.note_due {
+            delay = delay.min(due.saturating_duration_since(now).as_millis().clamp(1, 500) as u32);
+        }
+        if self
+            .player
+            .as_ref()
+            .is_some_and(player::Player::pending_keep)
+        {
+            delay = delay.min(8);
+        }
+        if let Some(ms) = self.hover_delay() {
+            delay = delay.min(ms);
+        }
+        if self.visible && self.dirty {
+            delay = delay.min(self.main.retry_delay().unwrap_or(0));
+        }
+        if let Some(press) = &self.panel.icon_press {
+            delay = delay.min(press.delay());
+        }
+        if let Some(ms) = self
+            .group_editor
+            .as_ref()
+            .and_then(|e| e.screen.retry_delay())
+        {
+            delay = delay.min(ms);
+        }
+        if !self.hidden {
+            for widget in self.widgets.values() {
+                if widget.awaiting_first_frame() {
+                    delay = delay.min(8);
+                } else if let Some(retry) = widget.retry_delay() {
                     delay = delay.min(retry);
                 }
             }
-            unsafe {
-                let _ = MsgWaitForMultipleObjectsEx(None, delay, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
-            }
+        }
+        let now = Instant::now();
+        let wait = self
+            .live
+            .iter()
+            .chain(&self.preview)
+            .chain(self.outputs.feeds())
+            .filter_map(|b| b.frame_delay(now))
+            .fold(Duration::from_millis(delay.into()), Duration::min);
+        let wait = if self.visible && self.panel.animating() && !self.dirty {
+            wait.min(
+                self.motion_interval
+                    .saturating_sub(self.panel.frame_time.elapsed()),
+            )
+        } else {
+            wait
+        };
+        self.frame_clock.wait(wait);
+    }
+    fn run(&mut self) -> Result<()> {
+        while self.pump()? {
+            self.wait_for_frame();
         }
         Ok(())
     }

@@ -6,7 +6,6 @@ use std::{
     fs::File,
     io::Read,
     os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
-    sync::mpsc::Sender,
 };
 use windows::{
     core::HSTRING,
@@ -52,7 +51,7 @@ fn prepare(key: &[u8; 32]) -> Result<File> {
     }
 }
 
-pub fn listen(mut input: Box<dyn Read>, tx: Sender<u8>) {
+pub fn listen(mut input: Box<dyn Read>, send: impl Fn(u8) -> bool) {
     let mut cmd = [0u8; 1];
     let mut pending = None;
     while input.read_exact(&mut cmd).is_ok() {
@@ -76,11 +75,11 @@ pub fn listen(mut input: Box<dyn Read>, tx: Sender<u8>) {
             }
             b'q' => break,
             byte => {
-                if tx.send(byte).is_err() {
+                if !send(byte) {
                     return;
                 }
             }
         }
     }
-    let _ = tx.send(b'q');
+    send(b'q');
 }

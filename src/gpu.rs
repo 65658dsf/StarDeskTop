@@ -72,6 +72,7 @@ pub struct Screen {
     pub height: f32,
     pub dpi: f32,
     size: [u32; 2],
+    pub presented_at: Option<Instant>,
     retry_at: Option<Instant>,
     failures: u8,
 }
@@ -139,6 +140,7 @@ impl Screen {
                 height: 0.,
                 dpi: 96.,
                 size: [desc.Width, desc.Height],
+                presented_at: None,
                 retry_at: None,
                 failures: 0,
             };
@@ -197,6 +199,9 @@ impl Screen {
             Ok(true)
         }
     }
+    pub fn awaiting_first_frame(&self) -> bool {
+        self.presented_at.is_none() && self.retry_at.is_none()
+    }
     pub fn wake(&mut self) {
         self.retry_at = None;
     }
@@ -219,35 +224,66 @@ impl Screen {
         }
     }
     pub fn retry_delay(&self) -> Option<u32> {
-        self.retry_at
-            .map(|due| due.saturating_duration_since(Instant::now()).as_millis() as u32)
+        self.retry_at.map(|due| {
+            due.saturating_duration_since(Instant::now())
+                .as_nanos()
+                .div_ceil(1_000_000) as u32
+        })
     }
     /// An occluded swap chain reports a successful HRESULT, but no frame
     /// was displayed. Keep the redraw pending and avoid spinning while hidden.
     pub fn frame(
         &mut self,
         g: &mut Gpu,
-        wait: bool,
+        optional: bool,
         draw: impl FnOnce(&mut Gpu, &Self) -> Result<()>,
     ) -> Result<bool> {
         if self.retry_delay().is_some_and(|delay| delay > 0) {
             return Ok(false);
         }
+        let mut busy = false;
         let result = self.resize(g).and_then(|ready| {
             if !ready {
                 return Ok(false);
             }
+            #[cfg(test)]
+            let before = Instant::now();
             draw(g, self)?;
-            let status = unsafe { self.swap.Present(u32::from(wait), DXGI_PRESENT(0)) };
+            #[cfg(test)]
+            let after = Instant::now();
+            let flags = if optional {
+                DXGI_PRESENT_DO_NOT_WAIT
+            } else {
+                DXGI_PRESENT(0)
+            };
+            let mut status = unsafe { self.swap.Present(0, flags) };
+            if flags == DXGI_PRESENT_DO_NOT_WAIT && status == DXGI_ERROR_INVALID_CALL {
+                status = unsafe { self.swap.Present(0, DXGI_PRESENT(0)) };
+            }
+            #[cfg(test)]
+            crate::desktop_test::preview_perf::note(
+                self.hwnd,
+                after.duration_since(before),
+                after.elapsed(),
+                status == DXGI_STATUS_OCCLUDED
+                    || (status.is_err() && status != DXGI_ERROR_WAS_STILL_DRAWING),
+                status == DXGI_ERROR_WAS_STILL_DRAWING,
+            );
+            if status == DXGI_ERROR_WAS_STILL_DRAWING {
+                busy = true;
+                return Ok(false);
+            }
             status.ok()?;
             Ok(status != DXGI_STATUS_OCCLUDED)
         });
         match result {
             Ok(true) => {
+                self.presented_at = Some(Instant::now());
                 self.failures = 0;
                 self.retry_at = None;
                 return Ok(true);
             }
+            Ok(false) if busy => return Ok(false),
             Ok(false) => {}
             Err(e) => {
                 // A failed ResizeBuffers or EndDraw can leave the target
@@ -271,6 +307,7 @@ impl Screen {
 pub struct Texture {
     pub tex: ID3D11Texture2D,
     pub srv: ID3D11ShaderResourceView,
+    target: ID3D11RenderTargetView,
     pub w: u32,
     pub h: u32,
     pub tone: [f32; 4],
@@ -354,8 +391,12 @@ impl Texture {
             let mut srv = None;
             g.device
                 .CreateShaderResourceView(&tex, None, Some(&mut srv))?;
+            let mut target = None;
+            g.device
+                .CreateRenderTargetView(&tex, None, Some(&mut target))?;
             Ok(Self {
                 tex,
+                target: target.context("无法创建壁纸渲染目标")?,
                 srv: srv.context("无法创建壁纸纹理")?,
                 w,
                 h,
@@ -528,7 +569,8 @@ impl Gpu {
                 let _ = protect.SetMultithreadProtected(true);
             }
             let dx: IDXGIDevice = device.cast()?;
-            dx.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(1)?;
+            // Leave room for the manager and one independent widget swap chain.
+            dx.cast::<IDXGIDevice1>()?.SetMaximumFrameLatency(2)?;
             let d2d = D2D1CreateDevice(&dx, None)?;
             d2d.SetMaximumTextureMemory(10 * 1024 * 1024);
             let dc: ID2D1DeviceContext5 = d2d
@@ -1043,8 +1085,48 @@ impl Gpu {
         true
     }
 }
+pub struct Readback {
+    texture: ID3D11Texture2D,
+    w: u32,
+    h: u32,
+}
+impl Readback {
+    pub fn pixels(&self, g: &Gpu, wait: bool) -> Result<Option<Pixels>> {
+        unsafe {
+            let mut data = D3D11_MAPPED_SUBRESOURCE::default();
+            let flags = if wait {
+                0
+            } else {
+                D3D11_MAP_FLAG_DO_NOT_WAIT.0 as u32
+            };
+            if let Err(err) = g
+                .ctx
+                .Map(&self.texture, 0, D3D11_MAP_READ, flags, Some(&mut data))
+            {
+                if !wait && err.code() == DXGI_ERROR_WAS_STILL_DRAWING {
+                    return Ok(None);
+                }
+                return Err(err.into());
+            }
+            let (w, h) = (self.w, self.h);
+            let mut bytes = Vec::with_capacity((w * h * 4) as usize);
+            for y in 0..h {
+                let from = data.pData.cast::<u8>().add((data.RowPitch * y) as usize);
+                bytes.extend_from_slice(std::slice::from_raw_parts(from, w as usize * 4));
+            }
+            g.ctx.Unmap(&self.texture, 0);
+            Ok(Some(Pixels { w, h, bytes }))
+        }
+    }
+}
 impl Gpu {
     pub fn readback(&self, tex: &ID3D11Texture2D, level: u32) -> Result<Pixels> {
+        self.copy_for_readback(tex, level)?
+            .pixels(self, true)?
+            .context("无法读取壁纸像素")
+    }
+
+    pub fn copy_for_readback(&self, tex: &ID3D11Texture2D, level: u32) -> Result<Readback> {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
@@ -1072,15 +1154,11 @@ impl Gpu {
             let temp = temp.unwrap();
             self.ctx
                 .CopySubresourceRegion(&temp, 0, 0, 0, 0, tex, level, None);
-            let mut data = D3D11_MAPPED_SUBRESOURCE::default();
-            self.ctx.Map(&temp, 0, D3D11_MAP_READ, 0, Some(&mut data))?;
-            let mut bytes = Vec::with_capacity((w * h * 4) as usize);
-            for y in 0..h {
-                let from = data.pData.cast::<u8>().add((data.RowPitch * y) as usize);
-                bytes.extend_from_slice(std::slice::from_raw_parts(from, w as usize * 4));
-            }
-            self.ctx.Unmap(&temp, 0);
-            Ok(Pixels { w, h, bytes })
+            Ok(Readback {
+                texture: temp,
+                w,
+                h,
+            })
         }
     }
 }
@@ -1098,11 +1176,8 @@ impl Gpu {
         scale: [f32; 2],
     ) -> Result<()> {
         unsafe {
-            let mut rtv = None;
-            self.device
-                .CreateRenderTargetView(&dst.tex, None, Some(&mut rtv))?;
             let c = &self.ctx;
-            c.OMSetRenderTargets(Some(&[rtv]), None);
+            c.OMSetRenderTargets(Some(&[Some(dst.target.clone())]), None);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT {
                 Width: dst.w as f32,
                 Height: dst.h as f32,

@@ -289,7 +289,10 @@ impl Limiter {
             self.last = None;
             return true;
         }
-        let slot = (time.as_micros() * rate as u128 + 500_000) / 1_000_000;
+        // Truncated frame timestamps may miss a boundary by a microsecond.
+        // Rounding to the nearest *slot* instead alternates between one and
+        // three source frames when taking 30 FPS out of a 60 FPS stream.
+        let slot = ((time.as_micros() + 1) * u128::from(rate)) / 1_000_000;
         self.last.replace((rate, slot)) != Some((rate, slot))
     }
 }
@@ -363,13 +366,24 @@ mod tests {
         }
     }
     #[test]
+    fn accept_source_rates_below_cap_and_preserve_fractional_rates() {
+        for (numerator, denominator) in [(24, 1), (25, 1), (30_000, 1001), (60_000, 1001)] {
+            let mut gate = Limiter::default();
+            for i in 0..3_600 {
+                let time = Duration::from_nanos(i * 1_000_000_000 * denominator / numerator);
+                assert!(gate.accept(time, 60));
+            }
+        }
+    }
+    #[test]
     fn limit_without_slow_motion() {
         for fps in RATES {
             let mut gate = Limiter::default();
-            let count = (0..60)
+            let accepted: Vec<_> = (0..960)
                 .filter(|i| gate.accept(Duration::from_micros(*i * 1_000_000 / 60), fps))
-                .count();
-            assert!(count.abs_diff(if fps == 0 { 60 } else { fps as usize }) <= 1);
+                .collect();
+            let step = if fps == 0 { 1 } else { 60 / fps as usize };
+            assert_eq!(accepted, (0..960).step_by(step).collect::<Vec<_>>());
         }
     }
 }

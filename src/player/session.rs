@@ -208,7 +208,9 @@ mod tests {
     #[ignore = "stdin peer for the handoff test"]
     fn command_peer() {
         let (tx, rx) = mpsc::channel();
-        crate::engine_control::listen(Box::new(std::io::stdin().lock()), tx);
+        crate::engine_control::listen(Box::new(std::io::stdin().lock()), move |b| {
+            tx.send(b).is_ok()
+        });
         assert_eq!(rx.into_iter().collect::<Vec<_>>(), b"prq");
     }
 
