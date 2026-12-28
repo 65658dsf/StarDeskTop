@@ -1,14 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod accent;
 mod apps;
+#[cfg(test)]
+mod audio;
 mod autostart;
 mod config;
 mod dashboard;
 mod desktop_icons;
 #[cfg(test)]
 mod desktop_test;
+#[cfg(test)]
+mod desktop_video;
+mod display;
 #[allow(dead_code)]
 mod engine_control;
+#[cfg(test)]
+mod engine_main;
+#[cfg(test)]
+mod engine_test;
 mod file_drop;
 mod gif_canvas;
 mod gpu;
@@ -16,18 +25,25 @@ mod group_edit;
 mod guides;
 mod icon_drag;
 mod imports;
+mod library;
 mod media;
 mod memory;
 mod monitor;
 mod mpkg;
 mod native;
+mod outputs;
 mod player;
+mod review;
 mod scene;
 mod shell_menu;
+mod shortcuts;
+mod studio;
+mod tools;
 mod update;
 mod video;
 mod view;
 mod wallpaper;
+mod workers;
 use anyhow::{bail, ensure, Context, Result};
 use config::{group_key, group_name, Config, ExitBehavior, GROUP_PAGE, WIDGETS};
 use gpu::{Gpu, Screen};
@@ -61,20 +77,37 @@ struct Thumbnails {
     requested: HashSet<String>,
 }
 impl Thumbnails {
-    fn new(hwnd: HWND) -> Self {
+    fn new(hwnd: HWND, workers: &mut workers::Workers) -> Self {
         let main = hwnd.0 as usize;
         let (requests, jobs) = mpsc::sync_channel::<(String, PathBuf)>(24);
         let (tx, results) = mpsc::sync_channel(2);
-        std::thread::spawn(move || unsafe {
+        workers.spawn(move |closing| unsafe {
             if CoInitializeEx(None, COINIT_MULTITHREADED).is_err() {
                 return;
             }
-            for (id, path) in jobs {
-                if tx.send((id, media::thumbnail(&path).ok())).is_err() {
+            let mut gpu = None;
+            loop {
+                let (id, path) = match jobs.recv_timeout(Duration::from_secs(4)) {
+                    Ok(job) => job,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        gpu = None;
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if closing.requested() {
+                    break;
+                }
+                let result = match wallpaper::extension(&path).as_str() {
+                    "mp4" | "mov" | "webm" | "m4v" | "ogv" => media::video_cover(&path, &mut gpu),
+                    _ => media::thumbnail(&path),
+                };
+                if tx.send((id, result.ok())).is_err() {
                     break;
                 }
                 wake(main);
             }
+            drop(gpu);
             CoUninitialize();
         });
         Self {
@@ -103,22 +136,24 @@ struct Desk {
     autostart: autostart::Controller,
     updates: update::Controller,
     engine: Engine,
+    catalog: wallpaper::Catalog,
     starting: Option<wallpaper::Startup>,
     shell_menu: Option<shell_menu::Pending>,
-    importing: Option<mpsc::Receiver<imports::Batch>>,
-    fetching_defaults: Option<mpsc::Receiver<Option<Result<usize>>>>,
+    importing: Option<mpsc::Receiver<imports::Message>>,
+    fetching_defaults: Option<mpsc::Receiver<update::media::Event>>,
     walls: Vec<Wall>,
     entries: Vec<apps::Entry>,
     main: Screen,
     widgets: BTreeMap<String, Screen>,
     desktop_icons: Option<desktop_icons::DesktopIcons>,
     player: Option<player::Player>,
+    outputs: outputs::Outputs,
     live: Option<Background>,
     preview: Option<Background>,
     fallback: Background,
-    gpu: Gpu,
     panel: Ui,
     editor: Option<native::Editor>,
+    note_due: Option<Instant>,
     group_editor: Option<group_edit::GroupEditor>,
     drag_preview: Option<Screen>,
     pointer_dirty: HashSet<usize>,
@@ -132,21 +167,29 @@ struct Desk {
     dirty: bool,
     widget_dirty: bool,
     sensor: monitor::Monitor,
+    scheduler: studio::Scheduler,
     ticks: u64,
     cursor: Option<WidgetDrag>,
     last_widget_frame: Instant,
     desktop_stamp: Vec<(PathBuf, Option<std::time::SystemTime>)>,
     icons: Option<mpsc::Receiver<Vec<apps::Entry>>>,
     thumbs: Thumbnails,
+    hover: Option<library::Hover>,
     last_clock: Instant,
-    // Join the theme notification thread last, after our windows are gone.
+    // Keep the graphics device alive until all UI caches and child windows
+    // are gone. All channels above must disconnect before workers are joined.
     accent: accent::Accent,
+    workers: workers::Workers,
+    gpu: Gpu,
 }
 impl Drop for Desk {
     fn drop(&mut self) {
+        self.workers.stop();
         if let Some(player) = self.player.as_mut() {
             player.request_stop();
         }
+        self.outputs.clear();
+        let _ = self.flush_note();
         self.editor = None;
         self.cursor = None;
         // Explorer shares input queues with our child windows. Do not keep
@@ -158,6 +201,9 @@ impl Drop for Desk {
         self.group_editor = None;
         if self.in_tray {
             native::tray(self.main.hwnd, false);
+        }
+        if !cfg!(test) {
+            shortcuts::clear(self.main.hwnd);
         }
         self.main.close_window();
         self.desktop_icons.take();
@@ -177,27 +223,44 @@ impl Desk {
         } else {
             imports::folder(&data)?.join("Default")
         };
-        let mut cfg = Config::read(&data)?;
+        let first_run = !cfg!(test) && !data.join("settings.json").exists();
+        let (mut cfg, recovery) = Config::recover(&data)?;
         if !dashboard::valid(&cfg.custom_layout) {
             cfg.custom_layout.clear();
         }
         apps::upgrade_groups(&mut cfg);
-        let engine = if cfg!(test) || !cfg.extension {
-            Engine::default()
-        } else {
-            Engine::find()
-        };
-        let walls = engine.catalogue(&defaults, &cfg.imports);
+        // Only resolve the last wallpaper synchronously. Workshop discovery and
+        // other imports must not delay creation of the manager window.
+        let engine = Engine::default();
+        let initial: Vec<_> = cfg
+            .imports
+            .iter()
+            .filter(|p| {
+                cfg!(test)
+                    || cfg.current.as_ref().is_some_and(|id| {
+                        wallpaper::key(p) == *id
+                            || (p
+                                .file_name()
+                                .is_some_and(|n| n.eq_ignore_ascii_case("project.json"))
+                                && p.parent()
+                                    .is_some_and(|d| id.starts_with(&wallpaper::key(d))))
+                    })
+            })
+            .cloned()
+            .collect();
+        let walls = engine.catalogue(&defaults, &initial);
         let hwnd = native::main_window()?;
         let acrylic = native::acrylic(hwnd, cfg.glass);
         let gpu = Gpu::new()?;
         let mut main = Screen::manager(&gpu, hwnd)?;
         main.drops = file_drop::Registration::new(hwnd).ok();
         let fallback = Background::open(&gpu, None)?;
+        let mut workers = workers::Workers::default();
         let mut d = Self {
             accent: accent::Accent::new(&data),
             desktop_icons: (!cfg!(test)).then(|| desktop_icons::DesktopIcons::new(&data)),
             data,
+            catalog: wallpaper::Catalog::new(hwnd.0 as usize, defaults.clone()),
             defaults,
             cfg,
             autostart: autostart::Controller::default(),
@@ -215,9 +278,14 @@ impl Desk {
             preview: None,
             fallback,
             player: None,
+            outputs: outputs::Outputs {
+                devices: display::displays(),
+                ..Default::default()
+            },
             widgets: BTreeMap::new(),
             panel: Ui::new(),
             editor: None,
+            note_due: None,
             group_editor: None,
             drag_preview: None,
             pointer_dirty: HashSet::new(),
@@ -231,12 +299,15 @@ impl Desk {
             dirty: true,
             widget_dirty: true,
             sensor: monitor::Monitor::new(hwnd),
+            scheduler: Default::default(),
             ticks: 0,
             cursor: None,
             last_widget_frame: Instant::now(),
             desktop_stamp: vec![],
             icons: None,
-            thumbs: Thumbnails::new(hwnd),
+            thumbs: Thumbnails::new(hwnd, &mut workers),
+            workers,
+            hover: None,
             last_clock: Instant::now(),
         };
         if d.main.drops.is_none() {
@@ -263,9 +334,25 @@ impl Desk {
         if let Err(e) = d.sync_preview() {
             d.toast(&e.to_string(), true);
         }
+        if !cfg!(test) {
+            d.catalog.request(&d.cfg, true);
+        } else {
+            d.release_disconnected();
+        }
         d.scan();
         if let Err(e) = d.widget_sync() {
             d.toast(&e.to_string(), true);
+        }
+        d.configure_keys();
+        if first_run && !d.cfg.studio.welcomed {
+            d.panel.modal = Some(("welcome", String::new()));
+            d.cfg.studio.welcomed = true;
+            if let Err(e) = d.save() {
+                d.toast(&e.to_string(), true);
+            }
+        }
+        if let Some(message) = recovery {
+            d.toast(&message, true);
         }
         Ok(d)
     }
@@ -278,14 +365,15 @@ impl Desk {
         let hwnd = self.main.hwnd.0 as usize;
         let (tx, rx) = mpsc::channel();
         self.fetching_defaults = Some(rx);
+        self.panel.files.download = library::Progress::starting();
         self.toast("正在下载默认壁纸，可继续导入自己的壁纸", false);
         std::thread::spawn(move || {
-            let result = update::media::download(&root, source, || {
-                if tx.send(None).is_ok() {
+            let result = update::media::download(&root, source, |event| {
+                if tx.send(event).is_ok() {
                     wake(hwnd);
                 }
             });
-            if tx.send(Some(result)).is_ok() {
+            if tx.send(update::media::Event::Done(result)).is_ok() {
                 wake(hwnd);
             }
         });
@@ -294,20 +382,51 @@ impl Desk {
         let Some(receiver) = &self.fetching_defaults else {
             return;
         };
-        let result = match receiver.try_recv() {
-            Ok(result) => result,
-            Err(mpsc::TryRecvError::Empty) => return,
-            Err(mpsc::TryRecvError::Disconnected) => Some(Err(anyhow::anyhow!("下载中断"))),
+        use update::media::Event;
+        let progress = &mut self.panel.files.download;
+        let mut changed = false;
+        let result = loop {
+            match receiver.try_recv() {
+                Ok(Event::Progress {
+                    completed,
+                    total,
+                    failure,
+                }) => {
+                    self.dirty = true;
+                    progress.completed = completed;
+                    progress.total = total;
+                    if let Some(err) = failure {
+                        progress.errors.push(err);
+                    } else {
+                        changed = true;
+                        progress.added += 1;
+                    }
+                }
+                Ok(Event::Done(result)) => break Some(result),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    break Some(Err(anyhow::anyhow!("下载中断")))
+                }
+                Err(mpsc::TryRecvError::Empty) => break None,
+            }
         };
-        self.walls = self.engine.catalogue(&self.defaults, &self.cfg.imports);
-        self.thumbs.requested.clear();
-        let _ = self.sync_preview();
+        if changed {
+            wallpaper::refresh_defaults(&mut self.walls, &self.defaults);
+            self.panel.files.reconcile(&self.walls);
+            let _ = self.sync_preview();
+        }
         if let Some(result) = result {
             self.fetching_defaults = None;
+            let progress = &mut self.panel.files.download;
+            progress.running = false;
             match result {
                 Ok(0) => self.toast("默认壁纸已齐全", false),
                 Ok(_) => self.toast("默认壁纸下载完成", false),
-                Err(_) => self.toast("默认壁纸未下载完成，可在设置中补齐", true),
+                Err(e) => {
+                    if progress.errors.is_empty() {
+                        progress.errors.push(e.to_string());
+                    }
+                    self.toast("部分默认壁纸未下载，点击进度查看并重试", true);
+                }
             }
         }
     }
@@ -344,11 +463,11 @@ impl Desk {
         let cfg = self.cfg.clone();
         let (tx, rx) = mpsc::channel();
         let hwnd = self.main.hwnd.0 as usize;
-        std::thread::spawn(move || unsafe {
+        self.workers.spawn(move |closing| unsafe {
             if CoInitializeEx(None, COINIT_APARTMENTTHREADED).is_err() {
                 return;
             }
-            let items = apps::scan(&cfg);
+            let items = apps::scan(&cfg, closing);
             CoUninitialize();
             if tx.send(items).is_ok() {
                 wake(hwnd);
@@ -361,29 +480,50 @@ impl Desk {
         let Some(hits) = self.panel.hits.get(&(self.main.hwnd.0 as usize)) else {
             return;
         };
-        for hit in hits.iter().filter(|h| h.name == "select") {
-            let id = &hit.id;
+        for hit in hits.iter() {
+            let id = match hit.name {
+                "select" => hit.id.as_str(),
+                "studio" => match hit.id.split_once('|') {
+                    Some(("choose", id)) if !id.is_empty() => id,
+                    Some(("template", "work")) => "wind",
+                    Some(("template", "game")) => "city",
+                    Some(("template", "night")) => "moon",
+                    Some(("use", index)) => {
+                        let Some(id) = index
+                            .parse::<usize>()
+                            .ok()
+                            .and_then(|i| self.cfg.studio.profiles.get(i))
+                            .and_then(|p| p.desktop.wallpaper.as_deref())
+                        else {
+                            continue;
+                        };
+                        id
+                    }
+                    _ => continue,
+                },
+                _ => continue,
+            };
             if self.gpu.images.contains_key(id) || self.thumbs.requested.contains(id) {
                 continue;
             }
-            let Some(wall) = self.walls.iter().find(|w| w.id == *id) else {
+            let Some(wall) = self.walls.iter().find(|w| w.id == id) else {
                 continue;
             };
             let path = wall
                 .preview
                 .as_ref()
-                .or_else(|| matches!(wall.kind, "image" | "gif").then_some(&wall.file));
+                .or_else(|| matches!(wall.kind, "image" | "gif" | "video").then_some(&wall.file));
             if let Some(path) = path {
                 if self
                     .thumbs
                     .requests
-                    .try_send((id.clone(), path.clone()))
+                    .try_send((id.to_owned(), path.clone()))
                     .is_err()
                 {
                     break;
                 }
             }
-            self.thumbs.requested.insert(id.clone());
+            self.thumbs.requested.insert(id.to_owned());
         }
     }
     fn regroup(&mut self) {
@@ -403,7 +543,38 @@ impl Desk {
         });
     }
     fn collect(&mut self) {
+        if self.note_due.is_some_and(|t| Instant::now() >= t) {
+            if let Err(err) = self.flush_note() {
+                self.note_due = Some(Instant::now() + Duration::from_secs(5));
+                self.toast(&format!("便签未保存，稍后重试 · {err}"), true);
+            }
+        }
         self.collect_defaults();
+        if let Some((engine, mut walls)) = self.catalog.collect() {
+            if self.live.is_none() && engine.current != self.engine.current {
+                self.paused = false;
+            }
+            self.engine = engine;
+            wallpaper::refresh_defaults(&mut walls, &self.defaults);
+            self.walls = walls;
+            if let Err(e) = self.sync_outputs() {
+                self.toast(&format!("副屏无法启动 · {e}"), true);
+            }
+            self.release_disconnected();
+            self.panel.files.reconcile(&self.walls);
+            self.thumbs.requested.clear();
+            if self
+                .panel
+                .selection
+                .as_ref()
+                .is_some_and(|id| !self.walls.iter().any(|w| w.id == *id))
+            {
+                self.panel.selection = None;
+            }
+            if let Err(e) = self.sync_preview() {
+                self.toast(&e.to_string(), true);
+            }
+        }
         if !cfg!(test) && self.cfg.auto_update_check && self.updates.due() {
             self.updates.start(
                 self.main.hwnd.0 as usize,
@@ -456,19 +627,29 @@ impl Desk {
                 Err(e) => self.toast(&e.to_string(), true),
             }
         }
-        if let Some(rx) = &self.importing {
+        while let Some(rx) = &self.importing {
             match rx.try_recv() {
-                Ok(batch) => {
+                Ok(imports::Message::Progress { completed, total }) => {
+                    self.panel.files.import.completed = completed;
+                    self.panel.files.import.total = total;
+                    self.dirty = true;
+                }
+                Ok(imports::Message::Done(batch)) => {
+                    self.panel.files.import.running = false;
                     self.importing = None;
                     if let Err(e) = self.finish_import(batch) {
                         self.toast(&format!("{e:#}"), true);
                     }
+                    break;
                 }
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.importing = None;
+                    self.panel.files.import.running = false;
+                    self.panel.files.import.errors.push("壁纸导入已中断".into());
                     self.toast("壁纸导入已中断", true);
+                    break;
                 }
-                Err(mpsc::TryRecvError::Empty) => {}
+                Err(mpsc::TryRecvError::Empty) => break,
             }
         }
         if let Some(rx) = &self.shell_menu {
@@ -478,6 +659,13 @@ impl Desk {
                     self.shell_menu = None;
                     match result {
                         Ok(Ok(shell_menu::Outcome::Rescan)) => self.scan(),
+                        Ok(Ok(shell_menu::Outcome::Renamed { from, to })) => {
+                            apps::relocate(&mut self.cfg, &from, &to);
+                            if let Err(e) = self.save() {
+                                self.toast(&format!("分组未保存 · {e}"), true);
+                            }
+                            self.scan();
+                        }
                         Ok(Ok(shell_menu::Outcome::Dismissed)) => {}
                         Ok(Ok(shell_menu::Outcome::Wallpaper { action, id })) => {
                             // The library can refresh while the popup is open. Never
@@ -596,12 +784,14 @@ impl Desk {
                 SetWindowLongPtrW(
                     v.hwnd,
                     GWLP_USERDATA,
-                    (!self.cfg.locked && !self.cfg.collapsed.contains(key)).into(),
+                    ((!self.cfg.locked || self.panel.studio.editing)
+                        && !self.cfg.collapsed.contains(key))
+                    .into(),
                 );
                 let _ = SetLayeredWindowAttributes(
                     v.hwnd,
                     COLORREF(0),
-                    (self.cfg.opacity.clamp(50, 100) as f32 * 2.55).round() as u8,
+                    self.cfg.studio.style(key).alpha(self.cfg.opacity),
                     LWA_ALPHA,
                 );
                 let _ = ShowWindow(
@@ -676,32 +866,69 @@ impl Desk {
         }
         Ok(())
     }
+    fn output(&self) -> display::Output {
+        display::Output {
+            mode: self.cfg.studio.screens.mode,
+            device: None,
+            power: self.cfg.studio.power,
+        }
+    }
     fn play_local(&mut self, wall: &Wall) -> Result<()> {
         ensure!(wall.file.is_file(), "壁纸已移动或删除");
-        let mut bg = if self.preview.as_ref().is_some_and(|b| b.id == wall.id) {
-            self.preview.take().unwrap()
+        // If a secondary fails to open, keep the current primary process and
+        // its playback position. No previous player is retired until all
+        // replacements have been prepared successfully.
+        let extra = self.prepare_outputs(true)?;
+        let output = self.output();
+        // Changing only a layout or policy shouldn't interrupt the media.
+        if let Some(p) = self.player.as_mut().filter(|p| p.matches(wall, &output)) {
+            p.set_mode(output.mode)?;
+            p.command(output.power.command());
+            p.command(if self.cfg.muted { b'm' } else { b's' });
+            if let Some(bg) = self.live.as_mut() {
+                bg.id.clone_from(&wall.id);
+            }
         } else {
-            Background::open(&self.gpu, Some(wall))?
-        };
-        self.player = None;
-        let player = player::Player::new(&self.data, wall, self.cfg.muted)?;
-        bg.pause(player.paused);
-        if player.preparing() {
-            bg.prepare_cache()?;
+            let mut bg = if self.preview.as_ref().is_some_and(|b| b.id == wall.id) {
+                self.preview.take().unwrap()
+            } else {
+                Background::open(&self.gpu, Some(wall))?
+            };
+            // Keep the current player and cache alive until its replacement
+            // has opened the media and accepted its initial frame.
+            let mut player = player::Player::start(
+                &self.data,
+                wall,
+                self.cfg.muted,
+                wall.kind == "video",
+                &output,
+            )?;
+            bg.pause(player.paused);
+            if player.preparing() {
+                bg.prepare_cache()?;
+            }
+            player.frame(&self.gpu, &bg)?;
+            self.paused = player.paused;
+            self.player = Some(player);
+            self.live = Some(bg);
         }
-        self.paused = player.paused;
-        self.player = Some(player);
-        self.live = Some(bg);
         self.cfg.current = Some(wall.id.clone());
+        self.scheduler.last = Some(Instant::now());
+        self.cfg.studio.remember(&wall.id);
+        self.panel.files.invalidate();
         self.panel.selection = None;
         self.preview = None;
-        self.draw_player()?;
-        Ok(())
-    }
-    fn draw_player(&mut self) -> Result<()> {
-        if let (Some(p), Some(bg)) = (&mut self.player, &self.live) {
-            p.frame(&self.gpu, bg)?;
+        if self.cfg.studio.screens.mode == config::DisplayMode::Separate {
+            if let Some(d) = self.outputs.devices.first() {
+                self.cfg
+                    .studio
+                    .screens
+                    .assignments
+                    .insert(d.id.clone(), wall.id.clone());
+            }
         }
+        self.install_outputs(extra);
+        self.outputs.command(if self.paused { b'p' } else { b'r' });
         Ok(())
     }
     fn apply(&mut self, id: &str) -> Result<()> {
@@ -740,7 +967,7 @@ impl Desk {
                 if wall.kind == "video" {
                     "正在直接播放原视频"
                 } else {
-                    "已由 StarDesk 应用到主屏幕"
+                    "已应用到桌面"
                 },
                 false,
             );
@@ -750,6 +977,10 @@ impl Desk {
     }
     fn open_external(&mut self, wall: &Wall) -> Result<()> {
         self.engine.send("openWallpaper", Some(wall))?;
+        self.cfg.studio.playlist.mode = config::Rotation::Off;
+        self.cfg.studio.remember(&wall.id);
+        self.panel.files.invalidate();
+        self.outputs.clear();
         self.live = None;
         self.player = None;
         self.cfg.current = None;
@@ -783,6 +1014,8 @@ impl Desk {
     }
     fn reset(&mut self) -> Result<()> {
         self.starting = None;
+        self.outputs.clear();
+        self.cfg.studio.playlist.mode = config::Rotation::Off;
         self.player = None;
         self.live = None;
         self.paused = false;
@@ -792,14 +1025,15 @@ impl Desk {
         self.sync_preview()
     }
     fn reload(&mut self) -> Result<()> {
-        self.engine = if !cfg!(test) && self.cfg.extension {
-            Engine::find()
-        } else {
-            Engine::default()
-        };
-        self.walls = self.engine.catalogue(&self.defaults, &self.cfg.imports);
+        self.catalog.request(&self.cfg, true);
+        self.panel.files.invalidate();
+        if !self.cfg.extension {
+            self.engine = Engine::default();
+            self.walls
+                .retain(|w| !matches!(w.source, "workshop" | "engine"));
+        }
         self.panel.selection = None;
-        self.thumbs.requested.clear();
+        self.dirty = true;
         self.sync_preview()
     }
     fn add_walls(&mut self, dir: bool) -> Result<()> {
@@ -817,44 +1051,65 @@ impl Desk {
                 p.push("project.json");
             }
         }
+        let total = files.len();
         self.importing = Some(imports::start(
             imports::folder(&self.data)?,
             files,
             self.main.hwnd.0 as usize,
             self.gpu.device.clone(),
+            &mut self.workers,
         )?);
+        self.panel.files.import = library::Progress::starting();
+        self.panel.files.import.total = total;
         self.toast("正在导入壁纸到 Wallpapers…", false);
         Ok(())
     }
     fn finish_import(&mut self, batch: imports::Batch) -> Result<()> {
         let mut first = None;
-        let mut errors = vec![];
         let mut added = 0;
+        let mut stored_walls = Vec::new();
         let mut next = self.cfg.clone();
-        for result in batch {
+        for (path, result) in batch {
             match result {
                 Ok(stored) => {
                     if stored.register(&mut next) {
                         added += 1
                     }
-                    first.get_or_insert(stored.wall.id);
+                    first.get_or_insert(stored.wall.id.clone());
+                    stored_walls.push(stored.wall);
                 }
-                Err(e) => errors.push(format!("{e:#}")),
+                Err(e) => {
+                    self.panel.files.import.errors.push(format!(
+                        "{} · {e:#}",
+                        path.file_name().unwrap_or_default().to_string_lossy()
+                    ));
+                    self.panel.files.import.retry.push(path);
+                }
             }
         }
+        self.panel.files.import.added = added;
+        self.panel.files.invalidate();
         if let Some(id) = first {
             if next.current != self.cfg.current && self.player.is_some() {
-                let copy = next
-                    .imports
+                let copy = stored_walls
                     .iter()
-                    .filter_map(|p| wallpaper::load(p, "import").ok())
                     .find(|w| Some(&w.id) == next.current.as_ref())
                     .context("找不到已导入的当前壁纸")?;
-                self.play_local(&copy)?;
+                let paused = self.paused;
+                self.play_local(copy)?;
+                if paused {
+                    self.set_paused(true);
+                }
             }
             next.save(&self.data)?;
             self.cfg = next;
-            self.reload()?;
+            let mut seen: HashSet<_> = self.walls.iter().map(|item| item.id.clone()).collect();
+            stored_walls.retain(|item| seen.insert(item.id.clone()));
+            self.walls.splice(0..0, stored_walls.into_iter().rev());
+            self.sync_outputs()?;
+            if self.catalog.busy {
+                self.catalog.request(&self.cfg, true);
+            }
             self.panel.jump(0);
             self.panel.selection = Some(id);
             self.sync_preview()?;
@@ -867,8 +1122,16 @@ impl Desk {
                 );
             }
         }
-        if let Some(err) = errors.first() {
-            bail!("{} 个项目未导入。{}", errors.len(), err)
+        let report = &self.panel.files.import;
+        if !report.errors.is_empty() || report.total > 1 {
+            self.toast(
+                &format!(
+                    "新增 {added} · 复用 {} · 失败 {}，点击进度查看详情",
+                    report.reused(),
+                    report.errors.len()
+                ),
+                !report.errors.is_empty(),
+            );
         }
         Ok(())
     }
@@ -878,6 +1141,7 @@ impl Desk {
     fn toggle_widget(&mut self, key: &str) -> Result<()> {
         let old = self.cfg.clone();
         let hidden = self.hidden;
+        self.cfg.checkpoint();
         if self.cfg.widgets.iter().any(|k| k == key) {
             self.cfg.widgets.retain(|k| k != key);
             if let Some(group) = group_name(key) {
@@ -901,22 +1165,26 @@ impl Desk {
             self.entries.iter().filter(|e| e.group == name).count()
         });
         let mut cfg = self.cfg.clone();
+        cfg.checkpoint();
         if !cfg.collapsed.remove(key) {
             cfg.collapsed.insert(key.into());
         }
         let rect = native::widget_bounds(key, &cfg, count, &[]).context("组件已移除")?;
         let old = native::bounds(hwnd)?;
-        native::resize_widget(hwnd, rect)?;
+        let radius = cfg.studio.style(key).radius();
+        native::resize_widget(hwnd, rect, radius)?;
         cfg.positions.insert(key.into(), (rect.left, rect.top));
         cfg.save(&self.data).inspect_err(|_| {
-            let _ = native::resize_widget(hwnd, old);
+            let _ = native::resize_widget(hwnd, old, radius);
         })?;
         self.cfg = cfg;
         unsafe {
             SetWindowLongPtrW(
                 hwnd,
                 GWLP_USERDATA,
-                (!self.cfg.locked && !self.cfg.collapsed.contains(key)).into(),
+                ((!self.cfg.locked || self.panel.studio.editing)
+                    && !self.cfg.collapsed.contains(key))
+                .into(),
             );
         }
         self.panel.hits.remove(&(hwnd.0 as usize));
@@ -966,6 +1234,7 @@ impl Desk {
                     self.cfg.groups.iter().any(|n| n == group),
                     "只能删除自建分组"
                 );
+                self.cfg.checkpoint_groups();
                 let key = group_key(group);
                 self.cfg.widgets.retain(|k| k != &key);
                 self.cfg.custom_layout.retain(|tile| tile.key != key);
@@ -1009,7 +1278,7 @@ impl Desk {
             self.autostart
                 .begin(self.main.hwnd, autostart::Request::Check);
         }
-        self.editor = None;
+        self.end_edit()?;
         self.dirty = true;
         let selected = self.panel.selection.is_some();
         self.panel.navigate(page, Instant::now());
@@ -1023,6 +1292,7 @@ impl Desk {
     fn edit(&mut self, h: HWND, hit: &Hit) -> Result<()> {
         let mut r = hit.area;
         let text = match hit.name {
+            "input" => &self.panel.studio.input.text,
             "note" => self.cfg.note.as_str(),
             "group" => &self.panel.new_group,
             _ => {
@@ -1033,16 +1303,31 @@ impl Desk {
         self.editor = Some(native::Editor::new(h, hit.name, r, text)?);
         Ok(())
     }
+    fn flush_note(&mut self) -> Result<()> {
+        if self.note_due.is_some() {
+            self.save()?;
+            self.note_due = None;
+        }
+        Ok(())
+    }
+    fn end_edit(&mut self) -> Result<()> {
+        self.edited()?;
+        self.editor = None;
+        self.flush_note()
+    }
     fn edited(&mut self) -> Result<()> {
         if let Some(e) = &self.editor {
             let value = e.text();
             match e.kind {
                 "note" => {
-                    self.cfg.note = value;
-                    self.widget_dirty = true;
-                    self.save()?;
+                    if self.cfg.note != value {
+                        self.cfg.note = value;
+                        self.widget_dirty = true;
+                        self.note_due = Some(Instant::now() + Duration::from_millis(500));
+                    }
                 }
                 "group" => self.panel.new_group = value,
+                "input" => self.panel.studio.input.text = value,
                 _ => {
                     self.panel.query = value;
                     self.panel.reset_scroll();
@@ -1070,6 +1355,7 @@ impl Desk {
         Ok(())
     }
     fn exit_prompt(&mut self) {
+        self.panel.clear_review();
         if !matches!(self.panel.modal, Some(("exit", _))) {
             self.exit_from_tray = !unsafe { IsWindowVisible(self.main.hwnd).as_bool() };
             self.panel.modal = Some(("exit", String::new()));
@@ -1089,6 +1375,7 @@ impl Desk {
         if matches!(self.panel.modal, Some(("exit", _))) {
             if let Some(p) = &mut self.player {
                 p.cancel_keep();
+                self.outputs.cancel();
             }
             if std::mem::take(&mut self.exit_from_tray) && self.in_tray {
                 unsafe {
@@ -1096,6 +1383,11 @@ impl Desk {
                 }
                 self.visible = false;
             }
+        }
+        if self.panel.reviewing() {
+            self.pressed = None;
+            self.panel.hits.remove(&(self.main.hwnd.0 as usize));
+            self.panel.clear_review();
         }
         self.panel.modal = None;
         self.panel.board = dashboard::Editor::default();
@@ -1109,28 +1401,27 @@ impl Desk {
         let Some(player) = &mut self.player else {
             return Ok(false);
         };
-        if !player.keep_ready()? {
+        if !player.keep_ready()? || !self.outputs.ready()? {
             return Ok(false);
         }
         if remember && self.cfg.exit_behavior != ExitBehavior::Keep {
             let mut config = self.cfg.clone();
             config.exit_behavior = ExitBehavior::Keep;
             config.save(&self.data)?;
-            if let Err(e) = player.commit_keep() {
+            if let Err(e) = self.outputs.commit(player) {
                 self.cfg.save(&self.data)?;
                 return Err(e);
             }
             self.cfg = config;
         } else {
-            player.commit_keep()?;
+            self.outputs.commit(player)?;
         }
         Ok(true)
     }
     // Only explicit quits come here. An update or OS shutdown must release
     // the engine executable without presenting a dialog or leaving a player.
     fn request_exit(&mut self, behavior: ExitBehavior) -> Result<bool> {
-        self.edited()?;
-        self.editor = None;
+        self.end_edit()?;
         let Some(player) = self.player.as_mut() else {
             return Ok(false);
         };
@@ -1140,11 +1431,16 @@ impl Desk {
                 if player.pending_keep() {
                     return Ok(true);
                 }
-                if let Err(error) = player.prepare_keep(self.paused) {
+                if let Err(error) = player
+                    .prepare_keep(self.paused)
+                    .and_then(|_| self.outputs.prepare(self.paused))
+                {
+                    player.cancel_keep();
+                    self.outputs.cancel();
                     self.exit_prompt();
                     return Err(error);
                 }
-                if player.preparing() {
+                if player.preparing() || self.outputs.refreshing() {
                     self.exit_prompt();
                 }
             }
@@ -1181,7 +1477,9 @@ impl Desk {
                     self.toggle_widget(&key.clone())?;
                 }
             }
-            "close" if matches!(self.panel.modal, Some(("exit", _))) => self.dismiss_dialog(),
+            "close" if self.panel.reviewing() || matches!(self.panel.modal, Some(("exit", _))) => {
+                self.dismiss_dialog()
+            }
             "close" if self.cfg.tray && self.in_tray => unsafe {
                 let _ = ShowWindow(main, SW_HIDE);
             },
@@ -1207,6 +1505,26 @@ impl Desk {
                     return self.request_exit(behavior);
                 }
             }
+            "studio" => {
+                if h != main
+                    && matches!(
+                        id.split('|').next(),
+                        Some("city" | "task" | "countdown" | "rest" | "focus" | "tab")
+                    )
+                {
+                    self.change_page(1)?;
+                    native::show(main);
+                    self.visible = true;
+                }
+                self.studio_action(id)?;
+            }
+            "details" => self.show_details(id)?,
+            "revealWall" => {
+                if let Some(w) = self.walls.iter().find(|w| w.id == id) {
+                    shell_menu::reveal(&w.file)?;
+                }
+            }
+            "input" => self.edit(h, &hit)?,
             "nav" => self.change_page(id.parse()?)?,
             "update" => {
                 use config::UpdateSource;
@@ -1292,6 +1610,7 @@ impl Desk {
                 let draft = &self.panel.board;
                 ensure!(dashboard::valid(&draft.tiles), "组件位置无效，请重新调整");
                 let mut next = self.cfg.clone();
+                next.checkpoint();
                 next.custom_layout.clone_from(&draft.tiles);
                 next.save(&self.data)?;
                 self.cfg = next;
@@ -1360,16 +1679,14 @@ impl Desk {
                         self.engine
                             .send(if self.paused { "play" } else { "pause" }, None)?;
                     }
-                    self.paused = !self.paused;
-                    if let Some(p) = &mut self.player {
-                        p.command(if self.paused { b'p' } else { b'r' });
-                    }
+                    self.set_paused(!self.paused);
                     if let Some(v) = &mut self.live {
                         v.pause(self.paused);
                     }
                 }
             }
             "favorite" => {
+                self.panel.files.invalidate();
                 if self.cfg.favorites.iter().any(|x| x == id) {
                     self.cfg.favorites.retain(|x| x != id);
                 } else {
@@ -1377,7 +1694,8 @@ impl Desk {
                 }
                 self.save()?;
             }
-            "import" | "add" | "newGroup" | "assign" | "deleteGroup" | "forgetWall" => {
+            "deleteGroup" | "forgetWall" => self.review(name, id.into()),
+            "import" | "add" | "newGroup" | "assign" => {
                 self.panel.modal = Some((name, id.into()));
                 self.panel.new_group.clear();
                 if name == "assign" {
@@ -1389,19 +1707,8 @@ impl Desk {
                 self.add_walls(name == "pickProject")?;
             }
             "dismiss" => self.dismiss_dialog(),
-            "confirm" => {
-                let key = self
-                    .panel
-                    .modal
-                    .take()
-                    .filter(|(_, target)| target == id)
-                    .map(|x| x.0);
-                if key == Some("deleteGroup") {
-                    self.app_action("deleteGroup", "", id)?;
-                } else if key == Some("forgetWall") {
-                    self.forget_wall(id)?;
-                }
-            }
+            "confirm" => self.confirm_review(id)?,
+            "keyDefault" => self.reset_recording(),
             "create" => {
                 self.app_action("group", "", &self.panel.new_group.clone())?;
                 self.panel.modal = None;
@@ -1428,7 +1735,9 @@ impl Desk {
             "fetchDefaults" => self.fetch_defaults(),
             "refresh" => {
                 self.reload()?;
-                self.toast("已刷新壁纸和扩展状态", false);
+                self.panel.files.refresh();
+                self.gpu.images.clear();
+                self.toast("正在后台刷新壁纸和扩展状态", false);
             }
             "widget" => {
                 ensure!(WIDGETS.iter().any(|w| w.0 == id), "未知的组件");
@@ -1468,6 +1777,7 @@ impl Desk {
                 self.widget_sync()?;
             }
             "resetWidgets" => {
+                self.cfg.checkpoint();
                 self.cfg.positions.clear();
                 self.cfg.sizes.clear();
                 self.cfg.collapsed.clear();
@@ -1564,6 +1874,7 @@ impl Desk {
                     }
                     "tray" => self.cfg.tray = !self.cfg.tray,
                     "locked" => {
+                        self.panel.studio.editing = false;
                         self.cfg.locked = !self.cfg.locked;
                         self.cursor = None;
                         self.widget_sync()?;
@@ -1622,6 +1933,7 @@ impl Desk {
             key != id && Some(&key) != project.as_ref()
         });
         next.favorites.retain(|v| v != id);
+        next.studio.forget(id);
         let playing = next.current.as_deref() == Some(id);
         if playing {
             next.current = None;
@@ -1629,6 +1941,7 @@ impl Desk {
         next.save(&self.data)?;
         self.cfg = next;
         if playing {
+            self.outputs.clear();
             self.player = None;
             self.live = None;
             self.paused = false;
@@ -1641,6 +1954,11 @@ impl Desk {
             self.panel.manual_pause = false;
         }
         self.walls.retain(|w| w.id != id);
+        self.panel.files.reconcile(&self.walls);
+        self.sync_outputs()?;
+        if self.catalog.busy {
+            self.catalog.request(&self.cfg, true);
+        }
         self.thumbs.requested.remove(id);
         self.gpu.images.remove(id);
         self.sync_preview()?;
@@ -1663,6 +1981,30 @@ impl Desk {
             return Ok(true);
         }
         match name {
+            "trayMenu" => return self.tray(),
+            "blurKeys" if h == main => {
+                if let Some(r) = &mut self.panel.recording {
+                    r.blur();
+                    self.dirty = true;
+                }
+            }
+            "hotkey" => {
+                // A notification may still be queued after unregistering.
+                if !self.cfg.studio.hotkeys || self.panel.studio.key_status.is_some() {
+                    return Ok(true);
+                }
+                // Registered combinations can arrive as WM_HOTKEY instead of a keydown.
+                // They must never switch desktops while the user is recording.
+                if self.panel.reviewing() {
+                    if let Some(id) = v["id"].as_i64().filter(|_| h == main) {
+                        self.review_hotkey(id as i32);
+                    }
+                    return Ok(true);
+                }
+                if let Some(cmd) = v["id"].as_i64().and_then(|id| shortcuts::action(id as i32)) {
+                    self.quick(cmd)?;
+                }
+            }
             "fileHover" => {
                 if let Some(id) = v["id"].as_str() {
                     self.set_file_hover(Some((h, id.to_owned())));
@@ -1767,7 +2109,7 @@ impl Desk {
                 self.main.wake();
                 self.dirty = true;
                 if name == "resize" {
-                    self.editor = None;
+                    self.end_edit()?;
                     self.panel.board.finish(true);
                 }
             }
@@ -1781,6 +2123,7 @@ impl Desk {
                 }
             }
             "display" | "taskbar" => {
+                self.screen_change()?;
                 self.main.wake();
                 self.dirty = true;
                 if name == "taskbar" {
@@ -1794,6 +2137,7 @@ impl Desk {
             "background" if self.live.is_none() => self.reload()?,
             "tick" => {
                 self.check_startup()?;
+                self.run_schedule()?;
                 self.ticks += 1;
                 self.widget_dirty = true;
                 self.dirty |= self.panel.page == 1 || self.panel.toast.is_some();
@@ -1802,17 +2146,7 @@ impl Desk {
                         self.scan();
                     }
                     if !cfg!(test) && self.cfg.extension && self.starting.is_none() {
-                        let now = Engine::find();
-                        if now.current != self.engine.current || now.running != self.engine.running
-                        {
-                            self.engine = now;
-                            self.walls = self.engine.catalogue(&self.defaults, &self.cfg.imports);
-                            if self.live.is_none() {
-                                self.paused = false;
-                            }
-                            self.thumbs.requested.clear();
-                            self.sync_preview()?;
-                        }
+                        self.catalog.request(&self.cfg, false);
                     }
                     if self.widgets.len() < self.cfg.widgets.len()
                         || self
@@ -1825,11 +2159,21 @@ impl Desk {
                 }
             }
             "edited" => self.edited()?,
+            "blurEdit"
+                if self
+                    .editor
+                    .as_ref()
+                    .is_some_and(|e| Some(e.hwnd.0 as u64) == v["handle"].as_u64()) =>
+            {
+                self.end_edit()?
+            }
             "down" | "double" => {
                 let hit = self.panel.hit(h, point);
+                if h == main && self.panel.reviewing() {
+                    self.panel.dialog_focus = None;
+                }
                 if self.editor.is_some() {
-                    self.edited()?;
-                    self.editor = None;
+                    self.end_edit()?;
                 }
                 if hit.name == "boardTrack" {
                     self.board_viewport(h).scrub(point[1], true);
@@ -1867,7 +2211,7 @@ impl Desk {
                     } else {
                         native::Edges::at(bounds, start)
                     };
-                    if !self.cfg.locked
+                    if (!self.cfg.locked || self.panel.studio.editing)
                         && (edges != native::Edges::default()
                             || matches!(hit.name, "moveStart" | "editGroup"))
                     {
@@ -1961,7 +2305,7 @@ impl Desk {
                     if let Some(drag) = self
                         .cursor
                         .as_mut()
-                        .filter(|d| d.hwnd == h && !self.cfg.locked)
+                        .filter(|d| d.hwnd == h && (!self.cfg.locked || self.panel.studio.editing))
                     {
                         let pt = icon_drag::screen_point(h, &v, point)?;
                         if let Some((key, _)) = self.widgets.iter().find(|(_, s)| s.hwnd == h) {
@@ -1972,6 +2316,7 @@ impl Desk {
                                 {
                                     return Ok(true);
                                 }
+                                self.cfg.checkpoint();
                                 drag.click = None;
                                 drag.guides = Some(guides::Guides::new(
                                     self.widgets
@@ -1997,7 +2342,11 @@ impl Desk {
                             } else {
                                 let r = drag.edges.resize(drag.bounds, delta, key);
                                 if native::bounds(h)? != r {
-                                    let size = native::resize_widget(h, r)?;
+                                    let size = native::resize_widget(
+                                        h,
+                                        r,
+                                        self.cfg.studio.style(key).radius(),
+                                    )?;
                                     self.cfg.sizes.insert(key.clone(), size);
                                     if let Some(name) = group_name(key) {
                                         self.panel.group_pages.remove(name);
@@ -2096,8 +2445,7 @@ impl Desk {
             "wheel" => {
                 let delta = -(v["amount"].as_i64().unwrap_or_default() as f32) / 120.;
                 if self.editor.as_ref().is_some_and(|e| e.kind == "note") {
-                    self.edited()?;
-                    self.editor = None;
+                    self.end_edit()?;
                 }
                 if h == main {
                     self.panel.wheel(delta);
@@ -2157,6 +2505,7 @@ impl Desk {
     }
 
     fn play_compatible(&mut self) -> Result<()> {
+        let output = self.output();
         self.player = None;
         let live = self.live.as_mut().context("当前壁纸已移除")?;
         let wall = self
@@ -2164,7 +2513,7 @@ impl Desk {
             .iter()
             .find(|w| w.id == live.id)
             .context("壁纸已移除")?;
-        let mut player = player::Player::start(&self.data, wall, self.cfg.muted, false)?;
+        let mut player = player::Player::start(&self.data, wall, self.cfg.muted, false, &output)?;
         if player.preparing() {
             live.prepare_cache()?;
         }
@@ -2178,6 +2527,9 @@ impl Desk {
 
     fn render(&mut self) -> Result<()> {
         self.collect();
+        self.update_library();
+        self.update_outputs();
+        self.update_tools();
         if let Err(e) = self.refresh_icon_drag() {
             self.cancel_icon();
             self.toast(&e.to_string(), true);
@@ -2201,8 +2553,12 @@ impl Desk {
             .as_ref()
             .is_some_and(player::Player::pending_keep);
         let mut changed = false;
+        let power = self.cfg.studio.power;
+        let auto = power.automatic(&self.outputs.sensor.current);
+        let rate = power.rate(&self.outputs.sensor.current, true);
         if let Some(bg) = &mut self.live {
-            let idle = !preparing && (!self.visible || self.preview.is_some());
+            bg.fps = if preparing { 0 } else { rate };
+            let idle = !preparing && (!self.visible || self.preview.is_some() || auto.is_some());
             // A paused desktop stays paused. Only the isolated encoder needs
             // the rest of the frames to finish a pending keep request.
             bg.pause((self.paused && !(keeping && preparing)) || idle);
@@ -2223,15 +2579,17 @@ impl Desk {
             }
         }
         if let Some(preview) = &mut self.preview {
+            preview.fps = rate;
             preview.pause(
                 !self.visible
+                    || auto.is_some()
                     || if self.panel.selection.is_some() {
                         self.panel.manual_pause
                     } else {
                         self.paused
                     },
             );
-            if !self.visible {
+            if !self.visible || auto.is_some() {
                 preview.release_decoder();
             }
             match preview.update(&self.gpu) {
@@ -2297,6 +2655,12 @@ impl Desk {
             autostart: &self.autostart,
             updates: &self.updates,
             fetching_defaults: self.fetching_defaults.is_some(),
+            displays: &self.outputs.devices,
+            auto_pause: self
+                .cfg
+                .studio
+                .power
+                .automatic(&self.outputs.sensor.current),
             scene_preview: bg.scene_preview,
             cfg: &self.cfg,
             walls: &self.walls,
@@ -2312,7 +2676,9 @@ impl Desk {
         };
         if self.last_clock.elapsed() >= Duration::from_secs(1) {
             self.last_clock = Instant::now();
-            self.widget_dirty |= self.widgets.contains_key("clock");
+            self.widget_dirty |= ["clock", "countdown", "pomodoro"]
+                .iter()
+                .any(|k| self.widgets.contains_key(*k));
             if let Some(card) =
                 custom.filter(|_| self.cfg.custom_layout.iter().any(|t| t.key == "clock"))
             {
@@ -2392,11 +2758,15 @@ impl Desk {
         }
         self.pointer_dirty.clear();
         if presented {
+            self.focus_prompt();
             self.request_thumbs();
         }
         Ok(())
     }
     fn key(&mut self, msg: &MSG) -> Result<bool> {
+        if self.review_key(msg)? {
+            return Ok(true);
+        }
         if msg.message != WM_KEYDOWN {
             return Ok(false);
         }
@@ -2450,7 +2820,11 @@ impl Desk {
                 self.pressed = None;
                 if let Some(d) = self.cursor.take() {
                     if let Some((key, _)) = self.widgets.iter().find(|(_, s)| s.hwnd == d.hwnd) {
-                        native::resize_widget(d.hwnd, d.bounds)?;
+                        native::resize_widget(
+                            d.hwnd,
+                            d.bounds,
+                            self.cfg.studio.style(key).radius(),
+                        )?;
                         self.cfg
                             .positions
                             .insert(key.clone(), (d.bounds.left, d.bounds.top));
@@ -2472,10 +2846,14 @@ impl Desk {
                 return Ok(true);
             }
             if self.editor.is_some() {
-                self.edited()?;
-                self.editor = None;
+                self.end_edit()?;
+                if matches!(self.panel.modal, Some(("input", _))) {
+                    self.dismiss_dialog();
+                }
             } else if self.panel.modal.is_some() {
                 self.dismiss_dialog();
+            } else if self.panel.studio.editing {
+                self.edit_layout()?;
             } else if self.panel.full {
                 self.panel.full = false;
             } else if self.panel.selection.is_some() {
@@ -2489,9 +2867,12 @@ impl Desk {
             return Ok(true);
         }
         if key == VK_RETURN.0 && self.editor.as_ref().is_some_and(|e| e.kind != "note") {
+            if self.editor.as_ref().is_some_and(|e| e.kind == "input") {
+                self.submit()?;
+                return Ok(true);
+            }
             let group = self.editor.as_ref().is_some_and(|e| e.kind == "group");
-            self.edited()?;
-            self.editor = None;
+            self.end_edit()?;
             if group {
                 self.action(
                     self.main.hwnd,
@@ -2545,6 +2926,7 @@ impl Desk {
             Err(e) => {
                 if let Some(p) = &mut self.player {
                     p.cancel_keep();
+                    self.outputs.cancel();
                 }
                 self.exit_prompt();
                 self.toast(&format!("无法保留壁纸引擎 · {e:#}"), true);
@@ -2594,19 +2976,28 @@ impl Desk {
     }
     fn run(&mut self) -> Result<()> {
         while self.pump()? {
-            let mut delay = if self.live.as_ref().is_some_and(Background::animated)
-                || self.preview.as_ref().is_some_and(Background::animated)
-            {
-                2
-            } else {
-                500
-            };
+            let now = Instant::now();
+            let mut delay = self
+                .live
+                .iter()
+                .chain(&self.preview)
+                .chain(self.outputs.feeds())
+                .filter_map(|b| b.frame_delay(now))
+                .min()
+                .unwrap_or(500);
+            if let Some(due) = self.note_due {
+                delay =
+                    delay.min(due.saturating_duration_since(now).as_millis().clamp(1, 500) as u32);
+            }
             if self
                 .player
                 .as_ref()
                 .is_some_and(player::Player::pending_keep)
             {
                 delay = delay.min(8);
+            }
+            if let Some(ms) = self.hover_delay() {
+                delay = delay.min(ms);
             }
             if self.visible && self.dirty {
                 delay = delay.min(self.main.retry_delay().unwrap_or(0));

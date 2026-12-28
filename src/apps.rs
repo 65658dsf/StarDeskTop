@@ -258,13 +258,16 @@ pub(crate) fn shell_icon(path: &Path) -> Option<String> {
     Some(format!("data:image/png;base64,{}", STANDARD.encode(out)))
 }
 
-pub fn scan(cfg: &Config) -> Vec<Entry> {
+pub fn scan(cfg: &Config, closing: &crate::workers::Shutdown) -> Vec<Entry> {
     use std::os::windows::fs::MetadataExt;
     let mut seen = HashSet::new();
     let mut paths = vec![];
     for id in [&FOLDERID_Desktop, &FOLDERID_PublicDesktop] {
         if let Some(dir) = known_dir(id) {
             for e in fs::read_dir(dir).into_iter().flatten().flatten() {
+                if closing.requested() {
+                    return Vec::new();
+                }
                 if e.metadata().is_ok_and(|m| m.file_attributes() & 6 == 0)
                     && !e.file_name().eq_ignore_ascii_case("desktop.ini")
                 {
@@ -276,11 +279,15 @@ pub fn scan(cfg: &Config) -> Vec<Entry> {
     paths.extend(
         cfg.additions
             .iter()
+            .take_while(|_| !closing.requested())
             .filter(|p| p.exists())
             .map(|p| (p.clone(), true)),
     );
     let mut entries = vec![];
     for (path, added) in paths {
+        if closing.requested() {
+            return Vec::new();
+        }
         let id = key(&path);
         if !seen.insert(id.clone()) {
             continue;
@@ -394,8 +401,73 @@ pub fn desktop_stamp() -> Vec<(PathBuf, Option<std::time::SystemTime>)> {
         .collect()
 }
 
+/// Move saved references together, including children of a renamed folder.
+pub fn relocate(cfg: &mut Config, from: &Path, to: &Path) {
+    let old = key(from);
+    let new = key(to);
+    let is_child = |s: &str| {
+        s.strip_prefix(&old)
+            .is_some_and(|rest| rest.starts_with('\\'))
+    };
+    for entry in &mut cfg.additions {
+        let id = key(entry);
+        if id == old {
+            *entry = to.into();
+        } else if is_child(&id) {
+            let suffix: PathBuf = entry.components().skip(from.components().count()).collect();
+            *entry = to.join(suffix);
+        }
+    }
+    let mut seen = HashSet::new();
+    cfg.additions.retain(|p| seen.insert(key(p)));
+    if old == new {
+        return;
+    }
+    let profiles = cfg
+        .studio
+        .profiles
+        .iter_mut()
+        .map(|p| &mut p.desktop.layout);
+    let snapshots = profiles
+        .chain(cfg.studio.history.iter_mut())
+        .filter_map(|l| l.grouping.as_mut().map(|g| &mut g.assignments));
+    for assignments in std::iter::once(&mut cfg.assignments).chain(snapshots) {
+        let changed: Vec<_> = assignments
+            .keys()
+            .filter(|v| **v == old || is_child(v))
+            .cloned()
+            .collect();
+        for id in changed {
+            if let Some(group) = assignments.remove(&id) {
+                assignments.insert(format!("{new}{}", &id[old.len()..]), group);
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn renamed_folder_keeps_shortcuts_and_manual_groups() {
+        let mut c = Config {
+            additions: vec![
+                r"C:\Work".into(),
+                r"C:\Work\1.lnk".into(),
+                r"C:\Workspace".into(),
+            ],
+            ..Default::default()
+        };
+        for p in &c.additions {
+            c.assignments.insert(key(p), "我的".into());
+        }
+        c.store_profile("原布局", false).unwrap();
+        relocate(&mut c, Path::new(r"C:\WORK"), Path::new(r"C:\新目录"));
+        assert!(c.assignments.contains_key(r"c:\新目录\1.lnk"));
+        assert_eq!(c.additions[1], Path::new(r"C:\新目录\1.lnk"));
+        assert!(c.assignments.contains_key(r"c:\workspace"));
+        c.apply_profile(0).unwrap();
+        assert!(c.assignments.contains_key(r"c:\新目录\1.lnk"));
+    }
     use super::*;
     #[test]
     fn dropped_paths_are_individual_windows_arguments() -> Result<()> {

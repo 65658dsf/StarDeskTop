@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeSet, HashMap},
     fs,
     io::{Read, Seek, SeekFrom},
     os::windows::fs::MetadataExt,
@@ -42,14 +42,7 @@ impl Copy {
         let existing = cfg.imports.iter().any(|p| wallpaper::key(p) == path);
         if source != path {
             if cfg.imports.iter().any(|p| wallpaper::key(p) == source) {
-                for id in &mut cfg.favorites {
-                    if *id == self.original_id {
-                        *id = self.wall.id.clone();
-                    }
-                }
-                if cfg.current.as_ref() == Some(&self.original_id) {
-                    cfg.current = Some(self.wall.id.clone());
-                }
+                cfg.relink_wall(&self.original_id, &self.wall.id);
             }
             cfg.imports.retain(|p| wallpaper::key(p) != source);
         }
@@ -60,40 +53,68 @@ impl Copy {
     }
 }
 
-pub type Batch = Vec<Result<Copy>>;
+pub type Batch = Vec<(PathBuf, Result<Copy>)>;
+pub enum Message {
+    Progress { completed: usize, total: usize },
+    Done(Batch),
+}
 pub fn start(
     root: PathBuf,
     files: Vec<PathBuf>,
     hwnd: usize,
     device: ID3D11Device,
-) -> Result<mpsc::Receiver<Batch>> {
+    workers: &mut crate::workers::Workers,
+) -> Result<mpsc::Receiver<Message>> {
     let (tx, rx) = mpsc::channel();
-    std::thread::Builder::new()
-        .name("Wallpaper import".into())
-        .spawn(move || {
+    workers.start(
+        std::thread::Builder::new().name("Wallpaper import".into()),
+        move |closing| {
             let initialized = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).is_ok() };
             let mut seen = BTreeSet::new();
-            let results = files
+            let files: Vec<_> = files
                 .into_iter()
                 .filter(|p| seen.insert(wallpaper::key(p)))
-                .map(|p| {
-                    store(&root, &p, initialized.then_some(&device)).with_context(|| {
-                        format!(
-                            "无法保存 {}",
-                            p.file_name().unwrap_or_default().to_string_lossy()
-                        )
-                    })
-                })
                 .collect();
+            let mut index = ManagedFiles::read(&root);
+            let total = files.len();
+            let mut results = Vec::with_capacity(total);
+            for p in files {
+                if closing.requested() {
+                    break;
+                }
+                let result = if initialized {
+                    store_with_index(&root, &p, Some(&device), &index)
+                } else {
+                    Err(anyhow::anyhow!("无法初始化媒体解码器"))
+                };
+                if let Ok(copy) = &result {
+                    if copy.wall.project.is_none() {
+                        index.insert(copy.path.clone());
+                    }
+                }
+                results.push((p, result));
+                if tx
+                    .send(Message::Progress {
+                        completed: results.len(),
+                        total,
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+                crate::wake(hwnd);
+            }
+            drop(device);
             if initialized {
                 unsafe {
                     CoUninitialize();
                 }
             }
-            if tx.send(results).is_ok() {
+            if tx.send(Message::Done(results)).is_ok() {
                 crate::wake(hwnd);
             }
-        })?;
+        },
+    )?;
     Ok(rx)
 }
 
@@ -195,20 +216,84 @@ fn check_video(device: &ID3D11Device, file: &Path) -> Result<()> {
     let mut decoder = crate::video::Decoder::open(device, file, None)?;
     let context = unsafe { device.GetImmediateContext()? };
     for _ in 0..32 {
-        match decoder.advance(&context, None)? {
+        match decoder.advance(&context, None, |_| true)? {
             crate::video::Update::Frame(_) => return Ok(()),
             crate::video::Update::End => break,
-            crate::video::Update::Wait(_) => {}
+            crate::video::Update::Wait(_) | crate::video::Update::Skipped => {}
         }
     }
     bail!("视频没有可解码的画面")
 }
+// Only flat, managed media are interchangeable. Never merge two project
+// directories by their movie alone, since they may have different assets.
+#[derive(Default)]
+struct ManagedFiles(HashMap<(String, u64), BTreeSet<PathBuf>>);
+impl ManagedFiles {
+    fn read(root: &Path) -> Self {
+        let mut result = Self::default();
+        for entry in fs::read_dir(root).into_iter().flatten().flatten() {
+            result.insert(entry.path());
+        }
+        result
+    }
+    fn insert(&mut self, file: PathBuf) {
+        if let Ok(meta) = direct(&file) {
+            if meta.is_file() {
+                self.0
+                    .entry((wallpaper::extension(&file), meta.len()))
+                    .or_default()
+                    .insert(file);
+            }
+        }
+    }
+    fn duplicate(&self, source: &Path) -> Option<&PathBuf> {
+        let key = (wallpaper::extension(source), direct(source).ok()?.len());
+        self.0
+            .get(&key)?
+            .iter()
+            .find(|candidate| same_content(source, candidate).unwrap_or(false))
+    }
+}
+#[cfg(test)]
 fn store(root: &Path, selected: &Path, device: Option<&ID3D11Device>) -> Result<Copy> {
+    store_with_index(root, selected, device, &ManagedFiles::read(root))
+}
+fn store_with_index(
+    root: &Path,
+    selected: &Path,
+    device: Option<&ID3D11Device>,
+    index: &ManagedFiles,
+) -> Result<Copy> {
     let original = wallpaper::load(selected, "import")?;
     let source = original.project.as_deref().unwrap_or(selected);
     fs::create_dir_all(root).context("无法创建 Wallpapers，请将程序放在可写目录")?;
     let dest = root.canonicalize()?;
     let package = mpkg::is_package(&original.file);
+    if !package {
+        // A valid extension alone is not evidence that this PC can open the
+        // file. Probe it on the import worker, before publishing a copy.
+        if let Some(device) = device {
+            match original.kind {
+                "video" => check_video(device, &original.file)
+                    .context("无法解码视频，请检查文件和系统解码器")?,
+                "image" | "gif" => {
+                    crate::media::thumbnail(&original.file)
+                        .context("无法解码图片，请检查文件和系统图像扩展")?;
+                }
+                _ => {}
+            }
+        }
+        if original.project.is_none() {
+            if let Some(existing) = index.duplicate(source) {
+                return Ok(Copy {
+                    source: selected.into(),
+                    original_id: original.id,
+                    path: existing.clone(),
+                    wall: wallpaper::load(existing, "import")?,
+                });
+            }
+        }
+    }
     if !package && source.canonicalize()?.starts_with(&dest) {
         return Ok(Copy {
             source: selected.into(),
@@ -374,7 +459,29 @@ mod tests {
             current: Some(wallpaper::key(&origin)),
             ..Config::default()
         };
+        let id = wallpaper::key(&origin);
+        cfg.studio.remember(&id);
+        cfg.studio.tags.insert(id.clone(), vec!["旅行".into()]);
+        cfg.studio.playlist.items.push(id.clone());
+        cfg.studio.playlist.day = Some(id.clone());
+        cfg.studio.screens.assignments.insert("D".into(), id);
+        cfg.store_profile("工作", false)?;
         ensure!(a.register(&mut cfg) && cfg.imports == [a.path.clone()]);
+        ensure!(
+            cfg.studio.tags[&a.wall.id] == ["旅行"] && cfg.studio.recent == [a.wall.id.clone()]
+        );
+        let profile = &cfg.studio.profiles[0].desktop;
+        ensure!(
+            profile.wallpaper.as_ref() == Some(&a.wall.id)
+                && profile.playlist.items == [a.wall.id.clone()]
+        );
+        ensure!(
+            profile.playlist.day.as_ref() == Some(&a.wall.id)
+                && profile.screens.assignments["D"] == a.wall.id
+        );
+        let renamed = base.0.join("新名字.mp4");
+        fs::copy(&origin, &renamed)?;
+        ensure!(store(&root, &renamed, None)?.path == a.path);
         ensure!(cfg.current == Some(a.wall.id.clone()) && cfg.favorites == [a.wall.id.clone()]);
         ensure!(!store(&root, &origin, None)?.register(&mut cfg));
         ensure!(store(&root, &a.path, None)?.path == a.path);

@@ -194,6 +194,9 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_COMMAND if (w.0 >> 16) as u32 == EN_CHANGE => {
             event(h, json!({"cmd":"edited"}));
         }
+        WM_COMMAND if (w.0 >> 16) as u32 == EN_KILLFOCUS => {
+            event(h, json!({"cmd":"blurEdit","handle":l.0 as u64}));
+        }
         WM_CTLCOLOREDIT => {
             let dc = HDC(w.0 as _);
             let _ = SetTextColor(dc, COLORREF(0xffffff));
@@ -246,6 +249,7 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_ACTIVATE if main && w.0 as u16 != WA_INACTIVE as u16 => {
             event(h, json!({"cmd":"active"}))
         }
+        WM_KILLFOCUS if main => event(h, json!({"cmd":"blurKeys"})),
         WM_SETTINGCHANGE if w.0 == SPI_SETDESKWALLPAPER.0 as usize => {
             event(h, json!({"cmd":"background"}))
         }
@@ -258,9 +262,8 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         WM_ERASEBKGND => return LRESULT(1),
         WM_TIMER if w.0 == 1 => event(h, json!({"cmd":"tick"})),
         TRAY if l.0 == WM_LBUTTONUP as isize => show(h),
-        TRAY if l.0 == WM_RBUTTONUP as isize => {
-            let _ = tray_menu(h);
-        }
+        TRAY if l.0 == WM_RBUTTONUP as isize => event(h, json!({"cmd":"trayMenu"})),
+        WM_HOTKEY if main => event(h, json!({"cmd":"hotkey","id":w.0 as i32})),
         _ => {}
     }
     DefWindowProcW(h, msg, w, l)
@@ -352,6 +355,13 @@ pub fn register() -> Result<()> {
         Ok(())
     }
 }
+#[cfg(test)]
+pub fn unregister_test_class() -> Result<()> {
+    // UnregisterClass also fails if any test window still uses this class.
+    unsafe { UnregisterClassW(CLASS, Some(module()))? };
+    EVENTS.with(|q| q.borrow_mut().clear());
+    Ok(())
+}
 pub fn main_window() -> Result<HWND> {
     register()?;
     unsafe {
@@ -434,6 +444,30 @@ pub fn acrylic(h: HWND, enabled: bool) -> bool {
     }
 }
 
+pub fn notify(h: HWND, message: &str) {
+    let mut title = [0u16; 64];
+    let mut info = [0u16; 256];
+    for (slot, c) in title.iter_mut().take(63).zip("StarDesk".encode_utf16()) {
+        *slot = c;
+    }
+    for (slot, c) in info.iter_mut().take(255).zip(message.encode_utf16()) {
+        *slot = c;
+    }
+    let data = NOTIFYICONDATAW {
+        cbSize: size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: h,
+        uID: 1,
+        uFlags: NIF_INFO,
+        szInfoTitle: title,
+        szInfo: info,
+        dwInfoFlags: NIIF_INFO,
+        ..Default::default()
+    };
+    unsafe {
+        let _ = Shell_NotifyIconW(NIM_MODIFY, &data);
+    }
+}
+
 pub fn tray(h: HWND, enable: bool) -> bool {
     let mut data = NOTIFYICONDATAW {
         cbSize: size_of::<NOTIFYICONDATAW>() as u32,
@@ -459,24 +493,111 @@ pub fn tray(h: HWND, enable: bool) -> bool {
         }
     }
 }
-unsafe fn tray_menu(h: HWND) -> Result<()> {
-    let m = CreatePopupMenu()?;
-    AppendMenuW(m, MF_STRING, 1, w!("打开 StarDesk"))?;
-    AppendMenuW(m, MF_STRING, 2, w!("显示 / 隐藏桌面组件"))?;
-    AppendMenuW(m, MF_SEPARATOR, 0, None)?;
-    AppendMenuW(m, MF_STRING, 3, w!("退出"))?;
-    let mut p = POINT::default();
-    GetCursorPos(&mut p)?;
-    let _ = SetForegroundWindow(h);
-    let selected = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0;
-    DestroyMenu(m)?;
-    match selected {
-        1 => show(h),
-        2 => event(h, json!({"cmd":"toggleAll"})),
-        3 => event(h, json!({"cmd":"quit"})),
-        _ => {}
+pub fn tray_menu(h: HWND, cfg: &Config, paused: bool, hidden: bool) -> Result<u32> {
+    unsafe {
+        let m = CreatePopupMenu()?;
+        let selected = (|| -> Result<u32> {
+            AppendMenuW(m, MF_STRING, 1, w!("打开 StarDesk"))?;
+            AppendMenuW(
+                m,
+                MF_STRING,
+                2,
+                if hidden {
+                    w!("显示桌面组件")
+                } else {
+                    w!("隐藏桌面组件")
+                },
+            )?;
+            AppendMenuW(m, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(m, MF_STRING, 4, w!("上一张壁纸"))?;
+            AppendMenuW(m, MF_STRING, 5, w!("下一张壁纸"))?;
+            AppendMenuW(m, MF_STRING, 6, w!("随机切换"))?;
+            AppendMenuW(
+                m,
+                MF_STRING,
+                7,
+                if paused {
+                    w!("继续播放")
+                } else {
+                    w!("暂停壁纸")
+                },
+            )?;
+            AppendMenuW(m, MF_SEPARATOR, 0, None)?;
+            let profiles = CreatePopupMenu()?;
+            AppendMenuW(m, MF_POPUP, profiles.0 as usize, w!("桌面方案"))?;
+            for (i, profile) in cfg.studio.profiles.iter().enumerate() {
+                let flags = if cfg.studio.active.as_ref() == Some(&profile.name) {
+                    MF_CHECKED
+                } else {
+                    MF_STRING
+                };
+                AppendMenuW(
+                    profiles,
+                    flags,
+                    100 + i,
+                    &HSTRING::from(profile.name.replace('&', "&&")),
+                )?;
+            }
+            if !cfg.studio.profiles.is_empty() {
+                AppendMenuW(profiles, MF_SEPARATOR, 0, None)?;
+            }
+            AppendMenuW(profiles, MF_STRING, 8, w!("管理方案…"))?;
+            AppendMenuW(m, MF_STRING, 9, w!("编辑桌面布局"))?;
+            AppendMenuW(m, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(m, MF_STRING, 3, w!("退出 StarDesk"))?;
+            let mut p = POINT::default();
+            GetCursorPos(&mut p)?;
+            let _ = SetForegroundWindow(h);
+            Ok(
+                TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, p.x, p.y, None, h, None).0
+                    as u32,
+            )
+        })();
+        DestroyMenu(m)?;
+        selected
     }
-    Ok(())
+}
+
+/// The shell owns the overwrite prompt. Exporting never touches program files.
+pub fn backup_dialog(h: HWND, save: bool) -> Result<Option<PathBuf>> {
+    unsafe {
+        let dialog: IFileDialog = if save {
+            CoCreateInstance(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)?
+        } else {
+            CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)?
+        };
+        dialog.SetOptions(
+            FOS_FORCEFILESYSTEM
+                | FOS_NOCHANGEDIR
+                | FOS_DONTADDTORECENT
+                | FOS_PATHMUSTEXIST
+                | if save {
+                    FOS_OVERWRITEPROMPT
+                } else {
+                    FOS_FILEMUSTEXIST
+                },
+        )?;
+        dialog.SetFileTypes(&[COMDLG_FILTERSPEC {
+            pszName: w!("StarDesk 配置备份"),
+            pszSpec: w!("*.json"),
+        }])?;
+        dialog.SetDefaultExtension(w!("json"))?;
+        if save {
+            dialog.SetTitle(w!("导出桌面配置"))?;
+            dialog.SetFileName(w!("StarDesk-backup.json"))?;
+        } else {
+            dialog.SetTitle(w!("选择要恢复的 StarDesk 配置"))?;
+        }
+        if let Err(e) = dialog.Show(Some(h)) {
+            if e.code() == ERROR_CANCELLED.to_hresult() {
+                return Ok(None);
+            }
+            return Err(e.into());
+        }
+        Ok(Some(
+            owned_path(dialog.GetResult()?.GetDisplayName(SIGDN_FILESYSPATH)?).into(),
+        ))
+    }
 }
 
 pub unsafe fn owned_path(path: windows::core::PWSTR) -> String {
@@ -537,9 +658,19 @@ pub fn pick(h: HWND, apps: bool, directory: bool) -> Result<Vec<PathBuf>> {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_PARENT: std::cell::Cell<Option<HWND>> = const { std::cell::Cell::new(None) };
+}
+
 // Explorer on current Windows 11 puts a layered DefView above a child WorkerW.
 // Older versions expose the wallpaper WorkerW as a separate top-level window.
 unsafe fn desktop_host(widget: bool) -> Result<(HWND, HWND, bool)> {
+    #[cfg(test)]
+    if let Some(parent) = TEST_PARENT.get() {
+        ensure!(IsWindow(Some(parent)).as_bool() && !IsWindowVisible(parent).as_bool());
+        return Ok((parent, HWND_TOP, true));
+    }
     let progman =
         FindWindowW(w!("Progman"), None).map_err(|_| anyhow::anyhow!("未找到 Windows 桌面"))?;
     if !widget {
@@ -718,10 +849,13 @@ fn minimum_size(key: &str) -> (i32, i32) {
         "clock" => (205, 136),
         "system" | "custom" => (196, 146),
         "note" => (194, 120),
+        "todo" => (243, 190),
+        "weather" => (246, 179),
+        "countdown" | "pomodoro" => (242, 178),
         _ => (256, 149),
     }
 }
-pub fn resize_widget(hwnd: HWND, rect: RECT) -> Result<(i32, i32)> {
+pub fn resize_widget(hwnd: HWND, rect: RECT, radius: u8) -> Result<(i32, i32)> {
     let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
     let mut origin = POINT {
         x: rect.left,
@@ -738,15 +872,24 @@ pub fn resize_widget(hwnd: HWND, rect: RECT) -> Result<(i32, i32)> {
             h,
             SWP_NOACTIVATE,
         )?;
-        round_widget(hwnd, w, h)?;
+        round_widget(hwnd, w, h, radius)?;
     }
     Ok((
         (w as f64 / scale()).round() as i32,
         (h as f64 / scale()).round() as i32,
     ))
 }
-unsafe fn round_widget(hwnd: HWND, width: i32, height: i32) -> Result<()> {
-    let region = CreateRoundRectRgn(0, 0, width + 1, height + 1, px(42), px(42));
+pub fn set_radius(hwnd: HWND, radius: u8) -> Result<()> {
+    let r = bounds(hwnd)?;
+    unsafe { round_widget(hwnd, r.right - r.left, r.bottom - r.top, radius) }
+}
+unsafe fn round_widget(hwnd: HWND, width: i32, height: i32, radius: u8) -> Result<()> {
+    let diameter = px(i32::from(radius) * 2 + 2).min(width.min(height));
+    let region = if radius == 0 {
+        CreateRectRgn(0, 0, width, height)
+    } else {
+        CreateRoundRectRgn(0, 0, width + 1, height + 1, diameter, diameter)
+    };
     if SetWindowRgn(hwnd, Some(region), true) == 0 {
         let _ = DeleteObject(region.into());
         bail!("设置组件圆角失败");
@@ -841,7 +984,7 @@ pub fn layer(kind: &str, cfg: &Config, bounds: Option<RECT>) -> Result<HWND> {
                 h,
                 COLORREF(0),
                 if widget {
-                    (cfg.opacity.clamp(50, 100) as f32 * 2.55).round() as u8
+                    cfg.studio.style(kind).alpha(cfg.opacity)
                 } else {
                     255
                 },
@@ -850,7 +993,7 @@ pub fn layer(kind: &str, cfg: &Config, bounds: Option<RECT>) -> Result<HWND> {
             .context("无法启用桌面分层窗口")?;
         }
         if widget {
-            round_widget(h, width, height)?;
+            round_widget(h, width, height, cfg.studio.style(kind).radius())?;
         }
         SetWindowPos(
             h,
@@ -889,7 +1032,7 @@ pub fn group_popup(origin: POINT, size: (i32, i32), preview: bool) -> Result<HWN
             Some(module()),
             None,
         )?;
-        let init = round_widget(h, width, height).and_then(|_| {
+        let init = round_widget(h, width, height, 20).and_then(|_| {
             if preview {
                 SetLayeredWindowAttributes(h, COLORREF(0), 238, LWA_ALPHA)?;
             }

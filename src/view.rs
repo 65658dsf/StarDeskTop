@@ -10,31 +10,42 @@ use crate::{
 };
 use anyhow::Result;
 mod board;
+mod review;
 mod status;
+mod studio;
+mod tools;
 mod updates;
 use std::{collections::HashMap, rc::Rc, time::Instant};
 use windows::Win32::{
     Foundation::HWND, System::SystemInformation::GetLocalTime, UI::WindowsAndMessaging::*,
 };
-pub const NAV: [(&str, &str); 6] = [
+pub const NAV: [(&str, &str); 7] = [
     ("wallpaper", "壁纸库"),
     ("layout-dashboard", "桌面组件"),
     ("grid-2x2", "图标整理"),
     ("heart", "我的收藏"),
     ("layers", "创意工坊"),
     ("settings", "设置"),
+    ("panels-top-left", "桌面方案"),
 ];
 pub const WORKSHOP: usize = 4;
 pub const SETTINGS: usize = 5;
+pub const STUDIO: usize = 6;
 pub fn page_enabled(page: usize, cfg: &Config) -> bool {
     page < NAV.len() && (page != WORKSHOP || cfg.extension)
 }
-const WIDGET_NAMES: [(&str, &str); 6] = [
+pub const WIDGET_NAMES: [(&str, &str); 12] = [
     ("clock-3", "时钟"),
     ("calendar-days", "日历"),
     ("activity", "系统状态"),
     ("sticky-note", "便签"),
     ("grid-2x2-plus", config::CARD_TITLE),
+    ("sun", "天气"),
+    ("list", "待办事项"),
+    ("clock", "倒计时"),
+    ("gauge", "番茄钟"),
+    ("music", "媒体控制"),
+    ("monitor-play", "GPU 监控"),
     ("layout-grid", "图标分组"),
 ];
 use crate::group_edit::icon as group_icon;
@@ -116,6 +127,9 @@ struct ThumbDrag {
 }
 
 pub struct Ui {
+    pub files: crate::library::Library,
+    pub studio: crate::studio::Pane,
+    pub tools: crate::tools::Tools,
     pub page: usize,
     transition: Option<Transition>,
     viewport: [f32; 3],
@@ -138,6 +152,9 @@ pub struct Ui {
     pub limit: f32,
     pub toast: Option<(String, Instant)>,
     pub modal: Option<(&'static str, String)>,
+    pub recording: Option<crate::shortcuts::Recorder>,
+    pub restore: Option<Box<Config>>,
+    pub dialog_focus: Option<usize>,
     pub drag: Option<String>,
     pub month: i32,
     pub desktop_disks: status::Pages,
@@ -158,6 +175,12 @@ pub struct Ui {
 impl Ui {
     pub fn new() -> Self {
         Self {
+            files: Default::default(),
+            studio: crate::studio::Pane {
+                style_key: "clock".into(),
+                ..Default::default()
+            },
+            tools: Default::default(),
             page: 0,
             transition: None,
             viewport: [0.; 3],
@@ -180,6 +203,9 @@ impl Ui {
             limit: 0.,
             toast: None,
             modal: None,
+            recording: None,
+            restore: None,
+            dialog_focus: None,
             drag: None,
             month: 0,
             desktop_disks: status::Pages::default(),
@@ -218,6 +244,7 @@ impl Ui {
     }
     pub fn navigate(&mut self, page: usize, now: Instant) {
         self.thumb_drag = None;
+        self.clear_review();
         self.modal = None;
         if !self.motion || self.full || (page == self.page && self.transition.is_none()) {
             self.jump(page);
@@ -335,7 +362,7 @@ impl Ui {
                 self.board.viewport.step(delta.signum() as i32);
                 self.board.motion(self.mouse);
             }
-            Some("pickGroups" | "assign" | "editCard") => {
+            Some("pickGroups" | "assign" | "editCard" | "chooseWall" | "report") => {
                 self.scroll_to(true, self.group_scroll + delta * 104., true)
             }
             None if self.page == 1
@@ -413,6 +440,8 @@ pub struct Model<'a> {
     pub autostart: &'a crate::autostart::Controller,
     pub updates: &'a crate::update::Controller,
     pub fetching_defaults: bool,
+    pub displays: &'a [crate::display::Display],
+    pub auto_pause: Option<&'static str>,
     pub scene_preview: Option<crate::media::ScenePreview>,
     pub cfg: &'a Config,
     pub walls: &'a [Wall],
@@ -485,6 +514,7 @@ impl Model<'_> {
                 actions.push(("reset", "rotate-ccw"));
             }
             actions.push(("favorite", "heart"));
+            actions.push(("details", "info"));
         }
         actions.push(("full", if u.full { "minimize" } else { "expand" }));
         actions
@@ -614,6 +644,7 @@ impl Shelf {
 }
 struct Layout<'a> {
     page: usize,
+    workshop: bool,
     w: f32,
     h: f32,
     m: f32,
@@ -649,6 +680,7 @@ impl<'a> Layout<'a> {
         };
         Self {
             page: u.page,
+            workshop: m.cfg.extension,
             w,
             h,
             m: margin,
@@ -672,6 +704,11 @@ impl<'a> Layout<'a> {
         if index == 5 {
             return self.h - self.m - 59.;
         }
+        let index = if index == STUDIO {
+            4 + usize::from(self.workshop)
+        } else {
+            index
+        };
         self.m
             + if self.h < 700. { 77. } else { 94. }
             + index as f32 * 50.
@@ -821,7 +858,11 @@ pub fn draw(g: &mut Gpu, s: &Screen, u: &mut Ui, m: &Model, b: &Background) -> R
         t.blend(p.g, &l, &mut p.hits);
     }
     if let Some((key, id)) = p.u.modal.clone() {
-        p.dialog(&l, key, &id);
+        if p.u.reviewing() {
+            p.review_dialog(&l, s, &b.tex, key, &id)?;
+        } else {
+            p.dialog(&l, key, &id);
+        }
     }
     if let Some(id) = &p.u.drag {
         if let Some(e) = m.entries.iter().find(|e| &e.id == id) {
@@ -1091,7 +1132,7 @@ impl Painter<'_, '_> {
         }
         self.g
             .fill([x + 13., bottom - 12., width - 26., 1.], 0., fg, 0.17);
-        let last = if self.m.cfg.extension { WORKSHOP } else { 3 };
+        let last = STUDIO;
         if l.nav_y(last) + 51. < bottom - 79. {
             self.g
                 .fill([x + 15., bottom - 68., 35., 35.], 11., WHITE, 0.1);
@@ -1111,6 +1152,60 @@ impl Painter<'_, '_> {
         self.hit([m, m, l.side[2], 72.], "drag", "");
         self.hit([l.x, 0., l.w - l.x, 64.], "drag", "");
         self.label([l.x + 5., m, 195., 44.], NAV[self.u.page].1, 24, 1);
+        if library(l.page) {
+            let import = &self.u.files.import;
+            let download = &self.u.files.download;
+            let badge = if import.running
+                || !import.errors.is_empty()
+                || import.total > 1 && !download.running && download.errors.is_empty()
+            {
+                Some(import.status("导入"))
+            } else if download.running || !download.errors.is_empty() {
+                Some(download.status("下载"))
+            } else {
+                None
+            };
+            if let Some(text) = badge {
+                let bw = (l.search[0] - l.x - 130.).clamp(90., 154.);
+                self.pill(
+                    [l.search[0] - bw - 12., m + 5., bw, 34.],
+                    "studio",
+                    "report",
+                    &text,
+                    false,
+                );
+            }
+        }
+        if self.u.page == 1 {
+            let editing = self.u.studio.editing;
+            self.pill(
+                l.add,
+                "studio",
+                "edit",
+                if editing {
+                    "完成编辑"
+                } else {
+                    "编辑桌面"
+                },
+                editing,
+            );
+            if !self.m.cfg.studio.history.is_empty() {
+                self.pill(
+                    [l.add[0] - 108., l.add[1], 98., l.add[3]],
+                    "studio",
+                    "undo|0",
+                    "撤销布局",
+                    false,
+                );
+            }
+        }
+        if self.u.page == STUDIO {
+            if self.u.studio.tab == 0 {
+                self.pill(l.add, "studio", "onboard|0", "使用指南", false);
+            } else {
+                self.pill(l.add, "studio", "save", "＋  保存方案", true);
+            }
+        }
         if self.u.page == SETTINGS {
             self.pill(
                 l.add,
@@ -1172,6 +1267,10 @@ impl Painter<'_, '_> {
             return;
         }
         let [x, y, w, h] = [l.x, l.header, l.wide, l.h - l.header - l.m];
+        if page == STUDIO {
+            self.studio([x, y, w, h]);
+            return;
+        }
         if page == 1 || page == 2 {
             self.card([x, y, w, 62.]);
             if self.glass_pass {
@@ -1183,7 +1282,7 @@ impl Painter<'_, '_> {
                 return;
             }
             if page == 1 {
-                let hint = !self.m.cfg.locked && w >= 790.;
+                let hint = (!self.m.cfg.locked || self.u.studio.editing) && w >= 790.;
                 self.label(
                     [
                         x + 20.,
@@ -1203,9 +1302,15 @@ impl Painter<'_, '_> {
                 }
                 self.pill(
                     [x + w - 336., y + 13., 98., 36.],
-                    "lock",
-                    "",
-                    if self.m.cfg.locked {
+                    if self.u.studio.editing {
+                        "studio"
+                    } else {
+                        "lock"
+                    },
+                    if self.u.studio.editing { "edit" } else { "" },
+                    if self.u.studio.editing {
+                        "完成编辑"
+                    } else if self.m.cfg.locked {
                         "已锁定"
                     } else {
                         "可拖动"
@@ -1371,6 +1476,8 @@ impl Painter<'_, '_> {
         };
         let status = if paused {
             "已暂停"
+        } else if let Some(reason) = self.m.auto_pause {
+            reason
         } else if active {
             "正在使用"
         } else {
@@ -1396,15 +1503,32 @@ impl Painter<'_, '_> {
             _ => "静态",
         };
         let title = wall.map_or("系统桌面", |w| w.title.as_str());
+        let caption = format!("{status}   |   {source} · {kind}");
+        let width = caption
+            .chars()
+            .map(|c| match c {
+                ' ' | '|' => 4.,
+                '·' => 5.,
+                c if c.is_ascii() => 7.,
+                _ => 13.,
+            })
+            .sum::<f32>()
+            + 38.;
+        let badge = width.min(w - 12.);
+        self.g.fill([x, y - 102., badge, 28.], 14., DARK, 0.56);
         self.g.fill(
             [x + 10., y - 91., 7., 7.],
             3.5,
-            if paused { 0xfec880 } else { 0x8affd7 },
+            if paused || self.m.auto_pause.is_some() {
+                0xfec880
+            } else {
+                0x8affd7
+            },
             1.,
         );
         self.g.text(
-            [x + 24., y - 100., w - 46., 24.],
-            &format!("{status}   |   {source} · {kind}"),
+            [x + 24., y - 100., badge - 30., 24.],
+            &caption,
             13,
             0,
             WHITE,
@@ -1424,22 +1548,10 @@ impl Painter<'_, '_> {
         let id = self.m.shown(self.u).map_or("", |wall| &wall.id);
         let query = self.u.query.to_lowercase();
         let walls = self
-            .m
-            .walls
-            .iter()
-            .filter(|v| {
-                (match page {
-                    3 => self.m.cfg.favorites.contains(&v.id),
-                    WORKSHOP => matches!(v.source, "workshop" | "engine"),
-                    _ => v.source != "system",
-                }) && (match self.u.filter {
-                    1 => v.kind != "image",
-                    2 => v.kind == "image",
-                    3 => v.source == "import",
-                    _ => true,
-                }) && v.title.to_lowercase().contains(&query)
-            })
-            .collect::<Vec<_>>();
+            .u
+            .files
+            .listing(self.m.walls, self.m.cfg, page, self.u.filter, &query)
+            .to_vec();
         self.label(
             [x + 21., y, 110., 66.],
             match page {
@@ -1460,6 +1572,17 @@ impl Painter<'_, '_> {
         let filters = if page == 0 { 4 } else { 3 };
         let fw = if w < 730. { 59. } else { 65. };
         let fx = x + w - 116. - fw * filters as f32;
+        let order = match self.m.cfg.studio.order {
+            config::Order::Library => "默认",
+            config::Order::Recent => "最近使用",
+            config::Order::Imported => "导入时间",
+            config::Order::Title => "名称",
+            config::Order::Resolution => "分辨率",
+        };
+        self.g
+            .icon("arrow-down-wide-narrow", fx - 102., y + 25., 16., fg);
+        self.label([fx - 82., y + 16., 74., 34.], order, 12, 2);
+        self.hit([fx - 110., y + 16., 104., 34.], "studio", "order");
         self.filter_bar([fx, y + 16., fw * filters as f32, 34.], filters, fg, 0.19);
         for (idx, text) in ["全部", "动态", "静态", "本地导入"]
             .iter()
@@ -1528,14 +1651,20 @@ impl Painter<'_, '_> {
                 2,
             );
         }
-        for (idx, v) in walls.into_iter().enumerate() {
+        for (idx, index) in walls.into_iter().enumerate() {
+            let v = &self.m.walls[index];
             let xx = area[0] + (idx % cols) as f32 * (cw + 16.);
             let yy = area[1] + (idx / cols) as f32 * step - scroll;
             if yy + step < area[1] || yy > area[1] + area[3] {
                 continue;
             }
             let pic = [xx + 2., yy + 2., cw - 4., step - 49.];
-            if !self.g.image(&v.id, pic, 15.) {
+            let key = if self.u.files.hover.as_ref() == Some(&v.id) {
+                crate::library::HOVER_KEY
+            } else {
+                &v.id
+            };
+            if !self.g.image(key, pic, 15.) {
                 self.g.fill(pic, 15., DARK, 0.38);
                 self.g.icon(
                     if v.kind == "video" { "play" } else { "image" },
@@ -1602,7 +1731,7 @@ impl Painter<'_, '_> {
         let [x, y, w, h] = r;
         let cols = if w < 765. { 2 } else { 3 };
         let cw = (w - 16. * (cols - 1) as f32) / cols as f32;
-        let ch = ((h - 16.) / 2.).max(228.);
+        let ch = ((h - 16.) / 2.).max(208.);
         let rows = WIDGET_NAMES.len().div_ceil(cols);
         let scroll = self.scroll_limit((ch + 16.) * rows as f32 - 16. - h);
         self.clip(r);
@@ -1611,6 +1740,9 @@ impl Painter<'_, '_> {
             let xx = x + col as f32 * (cw + 16.);
             let yy = y + row as f32 * (ch + 16.) - scroll;
             let height = ch;
+            if yy + height <= y || yy >= y + h {
+                continue;
+            }
             self.card(inset([xx, yy, cw, height], 1.));
             if self.glass_pass {
                 continue;
@@ -1745,6 +1877,9 @@ impl Painter<'_, '_> {
             }
             "system" => self.status([x, y, w, h], desktop),
             "custom" => self.custom_card([x, y, w, h], desktop),
+            "weather" | "todo" | "countdown" | "pomodoro" | "music" | "gpu" => {
+                self.tool_body(key, [x, y, w, h])
+            }
             "note" => {
                 let r = [x, y, w, h];
                 self.g.fill(r, 12., DARK, 0.12);
@@ -2546,6 +2681,9 @@ impl Painter<'_, '_> {
         self.hits.clear();
         self.g.fill([0., 0., l.w, l.h], 0., 0x071023, 0.48);
         self.hit([0., 0., l.w, l.h], "dismiss", "");
+        if self.studio_dialog(l, key, id) {
+            return;
+        }
         if key == "updates" {
             self.updates(l);
             return;
@@ -2581,8 +2719,7 @@ impl Painter<'_, '_> {
                 "assign" => "调整分组",
                 "newGroup" => "新建分组",
                 "exit" => "退出 StarDesk",
-                "deleteGroup" => "删除分组",
-                _ => "从壁纸库删除",
+                _ => "选择文件",
             },
             18,
             1,
@@ -2685,48 +2822,6 @@ impl Painter<'_, '_> {
                     }
                 }
             }
-            "deleteGroup" | "forgetWall" => {
-                if key == "forgetWall" {
-                    if let Some(wall) = self.m.walls.iter().find(|wall| wall.id == id) {
-                        self.label([x + 24., y + 62., w - 48., 32.], &wall.title, 15, 1);
-                    }
-                }
-                self.label(
-                    [
-                        x + 24.,
-                        y + if key == "deleteGroup" { 78. } else { 96. },
-                        w - 50.,
-                        64.,
-                    ],
-                    if key == "deleteGroup" {
-                        "移除这个分组？里面的图标将恢复自动分类。"
-                    } else if self.m.active == Some(id) {
-                        "这张壁纸正在使用。删除后会停止播放并移除收藏，磁盘上的文件会保留。"
-                    } else {
-                        "删除后会从壁纸库和收藏中移除，磁盘上的文件会保留。"
-                    },
-                    14,
-                    4,
-                );
-                self.pill(
-                    [x + w - 237., y + 182., 99., 38.],
-                    "dismiss",
-                    "",
-                    "取消",
-                    false,
-                );
-                self.pill(
-                    [x + w - 128., y + 182., 105., 38.],
-                    "confirm",
-                    id,
-                    if key == "deleteGroup" {
-                        "移除"
-                    } else {
-                        "确认删除"
-                    },
-                    true,
-                );
-            }
             _ => {
                 let wall = key == "import";
                 self.pill(
@@ -2774,11 +2869,14 @@ pub fn widget(
 ) -> Result<()> {
     let w = s.width;
     let h = s.height;
-    if m.cfg.glass {
-        g.widget_glass(s, &bg.tex, m.cfg.follow)?;
+    let style = m.cfg.studio.style(key);
+    let radius = (style.radius() as f32).min(h.min(w) * 0.5);
+    let glass = m.cfg.glass && style.glass != Some(0);
+    if glass {
+        g.widget_glass(s, &bg.tex, m.cfg.follow, &style)?;
     }
     g.begin(s);
-    if !m.cfg.glass {
+    if !glass {
         let tone = bg.tex.tone;
         g.fg = WHITE;
         g.fill([0., 0., w, h], 0., 0x212538, 1.);
@@ -2792,7 +2890,13 @@ pub fn widget(
             if m.cfg.follow { 0.29 } else { 0.08 },
         );
     }
-    g.border(inset([0., 0., w, h], 0.7), 20., WHITE, 0.36);
+    if let Some(tint) = style.tint {
+        g.fill([0., 0., w, h], radius, tint, 0.56);
+    }
+    let default_fg = g.fg;
+    g.font = style.font;
+    g.fg = style.text.unwrap_or(default_fg);
+    g.border(inset([0., 0., w, h], 0.7), radius, WHITE, 0.36);
     let main_mouse = u.mouse;
     u.mouse = u
         .widget_mouse
@@ -2842,7 +2946,23 @@ pub fn widget(
             "chevron-down"
         },
     );
-    if !m.cfg.locked && !collapsed {
+    if p.u.studio.editing {
+        p.g.border(
+            inset([0., 0., w, h], 2.),
+            m.cfg.studio.style(key).radius.unwrap_or(20) as f32,
+            0xa9a0ff,
+            1.,
+        );
+        for (x, y) in [
+            (12., 12.),
+            (w - 18., 12.),
+            (12., h - 18.),
+            (w - 18., h - 18.),
+        ] {
+            p.g.fill([x, y, 6., 6.], 3., WHITE, 0.98);
+        }
+    }
+    if (!m.cfg.locked || p.u.studio.editing) && !collapsed {
         for i in 0..3 {
             for j in 0..(3 - i) {
                 p.g.fill(
@@ -2856,6 +2976,8 @@ pub fn widget(
     }
     p.u.hits.insert(s.hwnd.0 as usize, Rc::new(p.hits));
     p.u.mouse = main_mouse;
+    p.g.font = 0;
+    p.g.fg = default_fg;
     p.g.end()
 }
 

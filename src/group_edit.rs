@@ -150,7 +150,7 @@ impl GroupEditor {
         let hover = action(self.mouse);
         let done = self.screen.frame(gpu, false, |g, s| {
             if cfg.glass {
-                g.widget_glass(s, &bg.tex, cfg.follow)?;
+                g.widget_glass(s, &bg.tex, cfg.follow, &Default::default())?;
             }
             g.begin(s);
             let body = [0., 0., s.width, s.height];

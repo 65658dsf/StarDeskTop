@@ -123,27 +123,83 @@ fn fetch_one(
     Err(last)
 }
 
-pub fn download(root: &Path, source: UpdateSource, mut on_file: impl FnMut()) -> Result<usize> {
+pub enum Event {
+    Progress {
+        completed: usize,
+        total: usize,
+        failure: Option<String>,
+    },
+    Done(Result<usize>),
+}
+
+fn download_missing(
+    catalog: &Catalog,
+    root: &Path,
+    mut fetch: impl FnMut(&Asset, &Path, bool) -> Result<()>,
+    mut notify: impl FnMut(Event),
+) -> Result<usize> {
+    let missing: Vec<_> = catalog
+        .files
+        .iter()
+        .filter(|a| !root.join(&a.path).is_file())
+        .collect();
+    let total = missing.len();
+    let mut failures = Vec::new();
+    let mut added = 0usize;
+    for (i, item) in missing.into_iter().enumerate() {
+        let target = root.join(&item.path);
+        let failure = match fetch(item, &target, added != 0) {
+            Ok(()) => {
+                added += 1;
+                None
+            }
+            Err(e) => {
+                failures.push(item.path.clone());
+                Some(format!("{} · {e:#}", item.path))
+            }
+        };
+        notify(Event::Progress {
+            completed: i + 1,
+            total,
+            failure,
+        });
+    }
+    ensure!(
+        failures.is_empty(),
+        "未下载 {} 个文件 · {}",
+        failures.len(),
+        failures.join("、")
+    );
+    Ok(added)
+}
+
+pub fn download(root: &Path, source: UpdateSource, notify: impl FnMut(Event)) -> Result<usize> {
     let catalog: Catalog = serde_json::from_str(stardesk_core::MEDIA)?;
     let routes: &[MediaRoute] = match source {
         UpdateSource::Mainland => &[MediaRoute::OpenList],
         UpdateSource::GitHub => &[MediaRoute::GitHub],
         UpdateSource::Auto => &[MediaRoute::OpenList, MediaRoute::GitHub],
     };
-    let mut added = 0;
-    for item in &catalog.files {
-        let target = root.join(&item.path);
-        if target.is_file() {
-            continue;
-        }
-        fetch_one(routes, added != 0, |route| {
-            save(catalog.open(item, route)?, &target, item)
-        })
-        .with_context(|| format!("下载默认壁纸失败 {}", item.path))?;
-        added += 1;
-        on_file();
-    }
-    Ok(added)
+    let mut offline = false;
+    download_missing(
+        &catalog,
+        root,
+        |item, target, had_progress| {
+            ensure!(!offline, "网络暂时不可用，联网后请重试");
+            let result = fetch_one(routes, had_progress, |route| {
+                save(catalog.open(item, route)?, target, item)
+            });
+            if let Err(e) = &result {
+                // Skip repeated timeouts only when WinHTTP explicitly reports a
+                // connectivity failure. A bad asset must not block later ones.
+                offline = e.downcast_ref::<windows::core::Error>().is_some_and(|e| {
+                    matches!(e.code().0 as u32 & 0xffff, 12007 | 12029) && !had_progress
+                });
+            }
+            result
+        },
+        notify,
+    )
 }
 
 pub fn installer() -> Result<()> {
@@ -151,7 +207,7 @@ pub fn installer() -> Result<()> {
         .with_file_name("Wallpapers")
         .join("Default");
     if first_use(&root, false) {
-        download(&root, UpdateSource::Auto, || {})?;
+        download(&root, UpdateSource::Auto, |_| {})?;
     }
     Ok(())
 }
@@ -159,6 +215,38 @@ pub fn installer() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_broken_cover_does_not_skip_the_video() -> Result<()> {
+        let catalog: Catalog = serde_json::from_str(stardesk_core::MEDIA)?;
+        let mut seen = vec![];
+        let mut failed = 0;
+        let root = crate::config::data_dir()?.join("missing-defaults");
+        let result = download_missing(
+            &catalog,
+            &root,
+            |item, _, _| {
+                seen.push(item.path.clone());
+                ensure!(!item.path.ends_with(".jpg"), "bad cover");
+                Ok(())
+            },
+            |event| {
+                if matches!(
+                    event,
+                    Event::Progress {
+                        failure: Some(_),
+                        ..
+                    }
+                ) {
+                    failed += 1
+                }
+            },
+        );
+        assert!(result.is_err());
+        assert!(seen.last().unwrap().ends_with(".mp4"));
+        assert_eq!(failed, 1);
+        Ok(())
+    }
+
     #[test]
     fn retries_only_the_selected_sources_after_a_failed_file() -> Result<()> {
         use MediaRoute::*;
@@ -181,9 +269,9 @@ mod tests {
         let dir = crate::config::data_dir()?.join("live-media");
         let root = dir.join("Default");
         assert!(first_use(&root, false));
-        assert_eq!(download(&root, UpdateSource::Mainland, || {})?, 7);
+        assert_eq!(download(&root, UpdateSource::Mainland, |_| {})?, 7);
         assert_eq!(stardesk_core::defaults(&root).count(), 6);
-        assert_eq!(download(&root, UpdateSource::Mainland, || {})?, 0);
+        assert_eq!(download(&root, UpdateSource::Mainland, |_| {})?, 0);
         assert!(!first_use(&root, false));
         Ok(())
     }

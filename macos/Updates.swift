@@ -114,7 +114,8 @@ final class Updates: ObservableObject {
     }
 
     // Both the installer and first portable launch use this same catalog.
-    func fetchDefaults(in folder: URL, onFile: () -> Void) async throws -> Int {
+    struct PartialDownload: Error { let paths: [String] }
+    func fetchDefaults(in folder: URL, progress: (Int, Int) -> Void = { _,_ in }, onFile: () -> Void) async throws -> Int {
         let fm = FileManager.default
         let catalog = try MediaCatalog.read()
         let root = folder.appendingPathComponent("Default")
@@ -126,10 +127,15 @@ final class Updates: ObservableObject {
         case "GitHub": order = [false]
         default: order = [true, false]
         }
+        var failed = [String]()
+        progress(0, missing.count)
         for (index, item) in missing.enumerated() {
+            try Task.checkCancellation()
+            defer { progress(index + 1, missing.count) }
             let target = root.appendingPathComponent(item.path)
             let dir = target.deletingLastPathComponent()
-            try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+            do { try fm.createDirectory(at: dir, withIntermediateDirectories: true) }
+            catch { failed.append(item.path); continue }
             var saved = false
             let start = ProcessInfo.processInfo.systemUptime
             for (attempt, mainland) in (order + order).enumerated() {
@@ -160,8 +166,9 @@ final class Updates: ObservableObject {
                     break
                 } catch { continue }
             }
-            if !saved { throw URLError(.cannotLoadFromNetwork) }
+            if !saved { failed.append(item.path) }
         }
+        if !failed.isEmpty { throw PartialDownload(paths: failed) }
         return missing.count
     }
 

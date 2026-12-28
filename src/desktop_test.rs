@@ -1,5 +1,22 @@
 //! Opt in on Windows. Uses an isolated profile and never sends commands to Wallpaper Engine.
 use super::*;
+mod outputs_test;
+mod review_test;
+pub(crate) use outputs_test::engine_command;
+struct HiddenParent;
+impl HiddenParent {
+    fn new(h: HWND) -> Self {
+        assert!(!unsafe { IsWindowVisible(h) }.as_bool());
+        native::TEST_PARENT.set(Some(h));
+        Self
+    }
+}
+impl Drop for HiddenParent {
+    fn drop(&mut self) {
+        native::TEST_PARENT.set(None);
+    }
+}
+
 use windows::Win32::System::{ProcessStatus::*, Threading::GetCurrentProcess};
 fn memory() {
     unsafe {
@@ -180,7 +197,10 @@ fn file_drop_roundtrip() -> Result<()> {
             .context("无法构建拖放数据")?
     };
     d.cfg.additions = vec![docs[0].clone(), exe.clone(), shortcut.clone()];
-    d.entries = apps::scan(&d.cfg).into_iter().filter(|e| e.added).collect();
+    d.entries = apps::scan(&d.cfg, &workers::Shutdown::default())
+        .into_iter()
+        .filter(|e| e.added)
+        .collect();
     ensure!(d.entries.len() == 3);
     for e in &mut d.entries {
         assert_eq!(e.accepts_files, e.path != docs[0]);
@@ -421,6 +441,8 @@ fn check_page_frames(d: &mut Desk, search: gpu::Rect) -> Result<()> {
         autostart: &d.autostart,
         updates: &d.updates,
         fetching_defaults: false,
+        displays: &d.outputs.devices,
+        auto_pause: None,
         scene_preview: None,
         cfg: &d.cfg,
         walls: &d.walls,
@@ -510,6 +532,340 @@ fn check_page_frames(d: &mut Desk, search: gpu::Rect) -> Result<()> {
         (levels[2] - (levels[0] + levels[5]) * 0.5).abs() < 2.,
         "handoff brightness {levels:?}"
     );
+    Ok(())
+}
+
+// Palette indices 0 and 1, with per-frame delay in hundredths.
+fn fixture_gif(root: &std::path::Path, delays: &[u8]) -> Result<Wall> {
+    let mut bytes = b"GIF89a\x01\x00\x01\x00\x80\x00\x00\xff\x00\x00\x00\xff\x00".to_vec();
+    for (i, delay) in delays.iter().enumerate() {
+        bytes.extend([
+            0x21,
+            0xf9,
+            4,
+            0,
+            *delay,
+            0,
+            0,
+            0,
+            0x2c,
+            0,
+            0,
+            0,
+            0,
+            1,
+            0,
+            1,
+            0,
+            0,
+            2,
+            2,
+            if i % 2 == 0 { 0x44 } else { 0x4c },
+            1,
+            0,
+        ]);
+    }
+    bytes.push(0x3b);
+    let path = root.join(format!("frames-{}.gif", delays.len()));
+    std::fs::write(&path, bytes)?;
+    wallpaper::load(&path, "import")
+}
+#[test]
+#[ignore = "tests Direct3D, WIC and Media Foundation with two invisible, unparented render targets"]
+fn media_outputs_roundtrip() -> Result<()> {
+    let _runtime = Runtime::new()?;
+    let root = config::data_dir()?;
+    let gif = |delays: &[u8]| fixture_gif(&root, delays);
+    let gpu = Gpu::new()?;
+    let still = gif(&[10])?;
+    let mut poster = Background::open(&gpu, Some(&still))?;
+    ensure!(poster.still() && !poster.animated() && !poster.update(&gpu)?);
+    let anim = gif(&[4, 12])?;
+    let info = library::Details::read(&anim);
+    ensure!(
+        info.resolution == Some((1, 1)) && info.seconds == Some(0.16) && info.rate == Some(12.5),
+        "{}",
+        info.describe()
+    );
+    let mut bg = Background::open(&gpu, Some(&anim))?;
+    ensure!(bg.animated() && !bg.still());
+    ensure!(poster.frame_delay(Instant::now()).is_none());
+    bg.pause(true);
+    ensure!(bg.frame_delay(Instant::now()).is_none());
+    bg.pause(false);
+    bg.prepare_cache()?;
+    let start = Instant::now();
+    let mut timeline = Vec::new();
+    let mut polls = 0;
+    while !bg.ended && start.elapsed() < Duration::from_secs(2) {
+        if bg.update(&gpu)? && !bg.ended {
+            timeline.push((bg.position, gpu.readback(&bg.tex.tex, 0)?.bytes));
+        }
+        if !bg.ended {
+            polls += 1;
+            let delay = bg
+                .frame_delay(Instant::now())
+                .context("missing animation delay")?;
+            std::thread::sleep(Duration::from_millis(delay.into()));
+        }
+    }
+    println!("GIF 160ms loop needed {polls} waits");
+    ensure!(polls <= 8);
+    ensure!(
+        timeline.len() == 2
+            && timeline[0].0 == 0
+            && timeline[1].0 == 40
+            && timeline[0].1 != timeline[1].1
+    );
+    ensure!(bg.loop_end == Some(160));
+    let video = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/videos/ningning-bridal.mp4");
+    if !video.is_file() {
+        println!("No bundled video. GIF tests passed.");
+        return Ok(());
+    }
+    let file = wallpaper::load(&video, "import")?;
+    let info = library::Details::read(&file);
+    println!("Video metadata {}", info.describe());
+    ensure!(
+        info.resolution.is_some_and(|v| v.0 >= 3840)
+            && info.rate.is_some()
+            && info.seconds.is_some()
+    );
+    let small = media::video_cover(&video, &mut Some(gpu))?;
+    ensure!(small.w.max(small.h) <= 396 && small.w > 150 && !small.bytes.is_empty());
+    struct Hidden(HWND);
+    impl Hidden {
+        fn new(w: i32, h: i32) -> Result<Self> {
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WS_EX_TOOLWINDOW,
+                    w!("STATIC"),
+                    w!(""),
+                    WS_POPUP,
+                    0,
+                    0,
+                    w,
+                    h,
+                    None,
+                    None,
+                    None,
+                    None,
+                )?
+            };
+            ensure!(!unsafe { IsWindowVisible(hwnd) }.as_bool());
+            Ok(Self(hwnd))
+        }
+    }
+    impl Drop for Hidden {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = DestroyWindow(self.0);
+            }
+        }
+    }
+    let views = [Hidden::new(800, 450)?, Hidden::new(306, 520)?];
+    let mut live = desktop_video::Video::open(&video)?;
+    let mut frames = 0;
+    let mut skipped = 0;
+    let mut cap = display::Limiter::default();
+    for _ in 0..40 {
+        let update = live
+            .decoder
+            .advance(&live.ctx, None, |t| cap.accept(t, 15))?;
+        if matches!(update, video::Update::Skipped) {
+            skipped += 1;
+        }
+        if let video::Update::Frame(_) = update {
+            for window in &views {
+                live.draw(window.0)?;
+            }
+            frames += 1;
+            if frames == 2 {
+                live.discard_targets();
+            }
+            if frames == 4 {
+                break;
+            }
+        }
+    }
+    println!(
+        "At 15 FPS, drew {frames} frames on both outputs and skipped {skipped} texture uploads"
+    );
+    ensure!(frames == 4 && skipped >= 6);
+    Ok(())
+}
+
+#[test]
+#[ignore = "renders the new UI with Direct3D in a hidden manager and a temporary profile"]
+fn studio_roundtrip() -> Result<()> {
+    // Leave the user's visible manager, wallpaper, global keys and taskbar untouched.
+    ensure!(!config::data_dir()?.join("settings.json").exists());
+    let _runtime = Runtime::new()?;
+    let mut d = Desk::new()?;
+    let h = d.main.hwnd;
+    ensure!(!unsafe { IsWindowVisible(h) }.as_bool());
+    ensure!(d.cfg.widgets.is_empty() && d.cfg.current.is_none());
+    d.walls.retain(|v| v.source != "system");
+    println!("Rendered test snapshots at {}", d.data.display());
+    let render = |d: &mut Desk| -> Result<()> {
+        d.main.wake();
+        d.dirty = true;
+        d.render()?;
+        Ok(())
+    };
+    let take = |d: &mut Desk, n: &str| -> Result<()> {
+        d.main.wake();
+        snapshot(d, n)
+    };
+    let button = |d: &mut Desk, cmd: &str| -> Result<()> {
+        render(d)?;
+        click(d, "studio", cmd)
+    };
+    let submit = |d: &mut Desk, v: &str| -> Result<()> {
+        render(d)?;
+        let edit = d.editor.as_ref().context("input was not focused")?;
+        unsafe {
+            SetWindowTextW(edit.hwnd, &windows::core::HSTRING::from(v))?;
+        }
+        button(d, "submit")
+    };
+    d.panel.selection = Some("wind".into());
+    d.sync_preview()?;
+    d.panel.jump(view::STUDIO);
+    d.studio_action("onboard|0")?;
+    take(&mut d, "welcome.png")?;
+    button(&mut d, "onboard|1")?;
+    button(&mut d, "onboard|2")?;
+    button(&mut d, "start|wall")?;
+    d.panel.jump(view::STUDIO);
+    d.panel.selection = Some("wind".into());
+    d.sync_preview()?;
+    button(&mut d, "save")?;
+    take(&mut d, "profile-prompt.png")?;
+    submit(&mut d, "测试桌面")?;
+    ensure!(d.cfg.studio.profiles[0].name == "测试桌面");
+    button(&mut d, "template|work")?;
+    button(&mut d, "template|game")?;
+    button(&mut d, "template|night")?;
+    d.panel.toast = None;
+    button(&mut d, "at|0")?;
+    submit(&mut d, "08:35")?;
+    button(&mut d, "process|0")?;
+    submit(&mut d, "example.exe")?;
+    ensure!(d.cfg.studio.profiles[0].rule.time == Some(515));
+    ensure!(d.cfg.studio.profiles[0].rule.process == "example.exe");
+    take(&mut d, "profiles.png")?;
+    button(&mut d, "tab|1")?;
+    button(&mut d, "pick|day")?;
+    take(&mut d, "chooser.png")?;
+    button(&mut d, "choose|wind")?;
+    button(&mut d, "pick|night")?;
+    button(&mut d, "choose|moon")?;
+    button(&mut d, "rotation|day")?;
+    ensure!(d.cfg.studio.playlist.scheduled(12 * 60) == Some("wind"));
+    d.studio_action("rotation|off")?;
+    d.studio_action("pick|playlist")?;
+    button(&mut d, "choose|moon")?;
+    button(&mut d, "choose|city")?;
+    button(&mut d, "choose|wind")?;
+    render(&mut d)?;
+    click(&mut d, "dismiss", "")?;
+    d.studio_action("moveUp|1")?;
+    ensure!(d.cfg.studio.playlist.items == ["city", "moon", "wind"]);
+    d.studio_action("removeItem|0")?;
+    take(&mut d, "playback.png")?;
+    button(&mut d, "tab|2")?;
+    button(&mut d, "display|separate")?;
+    take(&mut d, "displays.png")?;
+    button(&mut d, "tab|3")?;
+    button(&mut d, "style|opacity-")?;
+    button(&mut d, "style|radius-")?;
+    button(&mut d, "style|glass-")?;
+    button(&mut d, "style|font")?;
+    d.studio_action("style|tint")?;
+    submit(&mut d, "#786AB3")?;
+    let theme = d.cfg.studio.style("clock");
+    ensure!(theme.radius() == 16 && theme.font == 1 && theme.tint == Some(0x786ab3));
+    ensure!(d.cfg.studio.style("note") == Default::default());
+    take(&mut d, "appearance.png")?;
+    button(&mut d, "tab|4")?;
+    button(&mut d, "key|0")?;
+    review_test::chord(&mut d, &[VK_CONTROL, VK_SHIFT, VK_F5])?;
+    render(&mut d)?;
+    click(&mut d, "confirm", "prev")?;
+    ensure!(shortcuts::binding(&d.cfg.studio, 0) == "Ctrl+Shift+F5");
+    button(&mut d, "tab|5")?;
+    button(&mut d, "task")?;
+    submit(&mut d, "整理工作区")?;
+    d.studio_action("done|0")?;
+    ensure!(d.cfg.studio.tasks[0].done);
+    d.studio_action("timer|countdown")?;
+    ensure!(d.panel.tools.countdown.running());
+    d.studio_action("timer|reset")?;
+    button(&mut d, "tab|6")?;
+    button(&mut d, "report")?;
+    render(&mut d)?;
+    click(&mut d, "dismiss", "")?;
+    d.show_details("moon")?;
+    for _ in 0..50 {
+        render(&mut d)?;
+        if d.panel.files.details.contains_key("moon") {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    ensure!(d
+        .panel
+        .files
+        .details
+        .get("moon")
+        .and_then(|d| d.resolution)
+        .is_some());
+    button(&mut d, "tags|moon")?;
+    submit(&mut d, "夜景，备用,夜景")?;
+    ensure!(d.cfg.studio.tags["moon"] == ["夜景", "备用"]);
+    take(&mut d, "details.png")?;
+    click(&mut d, "dismiss", "")?;
+    d.cfg.export(&d.data.join("copy.json"))?;
+    let backup = Config::import(&d.data.join("copy.json"))?;
+    ensure!(backup.studio == d.cfg.studio);
+    for (width, height) in [(1150, 765), (880, 610)] {
+        unsafe {
+            SetWindowPos(
+                h,
+                None,
+                0,
+                0,
+                (width as f64 * native::scale()) as i32,
+                (height as f64 * native::scale()) as i32,
+                SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
+            )?;
+        }
+        d.panel.jump(view::STUDIO);
+        for i in 0..studio::TABS.len() {
+            button(&mut d, &format!("tab|{i}"))?;
+            ensure!(d.panel.studio.tab == i);
+            take(&mut d, &format!("page-{width}-{i}.png"))?;
+        }
+        d.panel.jump(1);
+        take(&mut d, &format!("widgets-{width}.png"))?;
+        d.panel.scroll = d.panel.limit;
+        d.panel.goal = d.panel.limit;
+        take(&mut d, &format!("tools-{width}.png"))?;
+        button(&mut d, "media|toggle")?;
+        d.panel.jump(0);
+        d.panel.selection = Some("wind".into());
+        d.sync_preview()?;
+        d.panel.files.import = crate::library::Progress {
+            running: true,
+            total: 50,
+            completed: 27,
+            ..Default::default()
+        };
+        take(&mut d, &format!("library-{width}.png"))?;
+        d.panel.files.import = Default::default();
+    }
+    ensure!(!unsafe { IsWindowVisible(h) }.as_bool());
     Ok(())
 }
 
@@ -2154,7 +2510,7 @@ fn desktop_roundtrip() -> Result<()> {
     pump(&mut d, 500)?;
     status_roundtrip(&mut d)?;
     group_roundtrip(&mut d)?;
-    println!("five native widgets + three group windows + local wallpaper");
+    println!("eleven native widgets + three group windows + local wallpaper");
     memory();
     engine_memory(d.player.as_ref().unwrap())?;
     ensure!(d.widgets.len() == WIDGETS.len() + 3);
@@ -2363,6 +2719,477 @@ fn engine_memory(player: &player::Player) -> Result<()> {
             mem.PrivateWorkingSetSize as f64 / 1e6
         );
         ensure!(mem.WorkingSetSize > 0 && mem.PeakWorkingSetSize <= 50_000_000);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "uses a hidden parent window and an isolated profile"]
+fn profiles_roundtrip() -> Result<()> {
+    ensure!(!config::data_dir()?.join("settings.json").exists());
+    let _runtime = Runtime::new()?;
+    let mut d = Desk::new()?;
+    let h = d.main.hwnd;
+    ensure!(!unsafe { IsWindowVisible(h) }.as_bool());
+    ensure!(d.cfg.widgets.is_empty() && d.cfg.current.is_none());
+    let _reset = HiddenParent::new(h);
+    d.icons = None;
+    d.entries.clear();
+    d.walls.retain(|v| v.source != "system");
+    println!("Hidden widget snapshots at {}", d.data.display());
+    for name in ["work", "game", "night"] {
+        d.studio_action(&format!("template|{name}"))?;
+    }
+    for p in &mut d.cfg.studio.profiles {
+        p.desktop.wallpaper = None;
+    }
+    let capture = |d: &mut Desk| -> Result<()> {
+        d.widget_dirty = true;
+        for s in d.widgets.values_mut() {
+            s.wake();
+        }
+        d.main.wake();
+        d.render()?;
+        for key in &d.cfg.widgets {
+            let s = d
+                .widgets
+                .get(key)
+                .with_context(|| format!("missing widget {key}"))?;
+            ensure!(!unsafe { IsWindowVisible(s.hwnd) }.as_bool());
+            ensure!(unsafe { GetParent(s.hwnd) }? == h);
+            if group_name(key).is_none() {
+                let img = d.gpu.readback(&s.texture()?, 0)?;
+                save_png(&d.data.join(format!("widget-{key}.png")), img)?;
+            }
+        }
+        Ok(())
+    };
+    d.switch_profile(0)?;
+    ensure!(d.widgets.contains_key("todo") && d.widgets.contains_key("apps:办公学习"));
+    capture(&mut d)?;
+    let note = d.widgets["note"].hwnd;
+    let hit = d.panel.hits[&(note.0 as usize)]
+        .iter()
+        .find(|v| v.name == "note")
+        .context("note editor")?
+        .clone();
+    d.edit(note, &hit)?;
+    let edit = d.editor.as_ref().unwrap().hwnd;
+    unsafe {
+        SetWindowTextW(edit, &windows::core::HSTRING::from("待保存"))?;
+    }
+    d.edited()?;
+    ensure!(d.note_due.is_some() && d.cfg.note == "待保存");
+    ensure!(Config::read(&d.data)?.note != "待保存");
+    ensure!(d.quick("cycle").is_err());
+    d.note_due = Some(Instant::now());
+    d.collect();
+    ensure!(Config::read(&d.data)?.note == "待保存");
+    unsafe {
+        SetWindowTextW(edit, &windows::core::HSTRING::from("保留这条便签"))?;
+    }
+    d.end_edit()?;
+    ensure!(Config::read(&d.data)?.note == "保留这条便签");
+    let original = d.cfg.widgets.clone();
+    d.quick("hide")?;
+    ensure!(d.hidden && d.cfg.widgets == original);
+    d.quick("hide")?;
+    ensure!(!d.hidden && d.cfg.widgets == original);
+    d.quick("cycle")?;
+    ensure!(d.widgets.contains_key("gpu") && d.cfg.studio.power.fullscreen);
+    capture(&mut d)?;
+    d.quick("use|2")?;
+    ensure!(d.widgets.contains_key("weather") && d.cfg.muted);
+    d.cfg.locked = true;
+    d.widget_sync()?;
+    let clock = d.widgets["clock"].hwnd;
+    ensure!(unsafe { GetWindowLongPtrW(clock, GWLP_USERDATA) } == 0);
+    d.edit_layout()?;
+    ensure!(d.cfg.locked && d.panel.studio.editing);
+    ensure!(unsafe { GetWindowLongPtrW(clock, GWLP_USERDATA) } != 0);
+    ensure!(d.quick("cycle").is_err());
+    d.edit_layout()?;
+    ensure!(d.cfg.locked && !d.panel.studio.editing);
+    d.panel.studio.style_key = "clock".into();
+    for name in ["opacity-", "radius-", "glass-", "font"] {
+        d.studio_action(&format!("style|{name}"))?;
+    }
+    let mut alpha = 0;
+    unsafe {
+        GetLayeredWindowAttributes(clock, None, Some(&mut alpha), None)?;
+    }
+    ensure!(alpha == d.cfg.studio.style("clock").alpha(d.cfg.opacity));
+    ensure!(d.cfg.studio.style("weather").opacity.is_none());
+    capture(&mut d)?;
+    d.collapse_widget("clock")?;
+    ensure!(d.cfg.collapsed.contains("clock"));
+    d.studio_action("undo|0")?;
+    ensure!(!d.cfg.collapsed.contains("clock") && d.widgets.contains_key("clock"));
+    d.cfg.studio.profiles[0].desktop.wallpaper = Some("missing".into());
+    ensure!(d.switch_profile(0).is_err());
+    ensure!(d.cfg.studio.active.as_deref() == Some("夜间模式") && d.widgets.contains_key("clock"));
+    d.cfg.studio.profiles[0].desktop.wallpaper = None;
+    d.cfg.studio.automation = true;
+    d.cfg.studio.profiles[0].rule.time = Some(0);
+    d.run_schedule()?;
+    ensure!(d.cfg.studio.active.as_deref() == Some("工作模式"));
+    d.cfg.studio.profiles[1].rule.process = std::env::current_exe()?
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    d.run_schedule()?;
+    ensure!(d.cfg.studio.active.as_deref() == Some("游戏模式"));
+    d.cfg.studio.profiles[1].rule.process.clear();
+    d.run_schedule()?;
+    ensure!(d.cfg.studio.active.as_deref() == Some("工作模式"));
+    ensure!(d.cfg.note == "保留这条便签");
+    d.scheduler.rules_changed();
+    d.cfg.studio.active = None;
+    d.cfg.studio.profiles[0].rule.time = None;
+    d.cfg.studio.profiles[1].rule.process = std::env::current_exe()?
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    d.cfg.opacity = 71;
+    d.run_schedule()?;
+    ensure!(d.cfg.studio.active.as_deref() == Some("游戏模式"));
+    d.cfg.note = "切换时新增".into();
+    d.cfg.studio.profiles[1].rule.process.clear();
+    d.run_schedule()?;
+    ensure!(d.cfg.studio.active.is_none() && d.cfg.widgets == original);
+    ensure!(d.cfg.opacity == 71 && d.cfg.note == "切换时新增");
+    d.cfg.note = "保留这条便签".into();
+    d.cfg.studio.automation = false;
+    d.switch_profile(0)?;
+    d.cfg.favorites.push("wind".into());
+    let file = d.data.join("profiles.json");
+    d.cfg.export(&file)?;
+    d.cfg.favorites.clear();
+    d.cfg.note.clear();
+    d.switch_profile(2)?;
+    d.restore_backup(Config::import(&file)?)?;
+    ensure!(d.cfg.note == "保留这条便签" && d.cfg.favorites == ["wind"]);
+    ensure!(d.cfg.widgets == original && d.cfg.studio.active.as_deref() == Some("工作模式"));
+    let mut duplicate = d.cfg.clone();
+    duplicate
+        .studio
+        .bindings
+        .insert("prev".into(), "Ctrl+Alt+N".into());
+    ensure!(d.restore_backup(duplicate).is_err() && d.cfg.studio.bindings.is_empty());
+
+    // Deliver WM_HOTKEY only to this private manager. No system key is registered
+    // or pressed, and stale notifications after disabling keys must be ignored.
+    let chord = |d: &mut Desk, index: i32| -> Result<()> {
+        unsafe {
+            SendMessageW(
+                h,
+                WM_HOTKEY,
+                Some(WPARAM((shortcuts::FIRST + index) as usize)),
+                Some(LPARAM(0)),
+            );
+        }
+        while let Some((window, event)) = native::next() {
+            if event["cmd"] == "hotkey" {
+                ensure!(window == h && d.handle(window, event)?);
+                return Ok(());
+            }
+        }
+        anyhow::bail!("Manager did not receive shortcut")
+    };
+    d.studio_action("keys")?;
+    chord(&mut d, 4)?;
+    ensure!(d.hidden);
+    chord(&mut d, 4)?;
+    ensure!(!d.hidden);
+    chord(&mut d, 5)?;
+    ensure!(d.cfg.studio.active.as_deref() == Some("游戏模式"));
+    d.studio_action("keys")?;
+    chord(&mut d, 5)?;
+    ensure!(d.cfg.studio.active.as_deref() == Some("游戏模式"));
+    ensure!(!unsafe { IsWindowVisible(h) }.as_bool());
+    Ok(())
+}
+
+#[test]
+#[ignore = "isolated imports, corrupt media, retry and silent hover preview"]
+fn import_roundtrip() -> Result<()> {
+    use std::fs;
+    ensure!(!config::data_dir()?.join("settings.json").exists());
+    let _runtime = Runtime::new()?;
+    let mut d = Desk::new()?;
+    ensure!(!unsafe { IsWindowVisible(d.main.hwnd) }.as_bool());
+    let _parent = HiddenParent::new(d.main.hwnd);
+    println!("Hidden import test at {}", d.data.display());
+    d.icons = None;
+    d.entries.clear();
+    d.walls.retain(|w| w.source != "system");
+    let sample = fixture_gif(&d.data, &[15])?;
+    let other = d.data.join("另一名称.gif");
+    let broken = d.data.join("损坏的动图.gif");
+    let invalid_video = d.data.join("损坏的视频.mp4");
+    fs::copy(&sample.file, &other)?;
+    fs::write(&broken, b"GIF89a")?;
+    fs::write(&invalid_video, b"not a video")?;
+    let wait = |d: &mut Desk| -> Result<()> {
+        let start = Instant::now();
+        while d.importing.is_some() {
+            d.collect();
+            ensure!(start.elapsed() < Duration::from_secs(15));
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        ensure!(!d.panel.files.import.running);
+        Ok(())
+    };
+    d.import_walls(
+        vec![
+            sample.file.clone(),
+            sample.file.clone(),
+            other.clone(),
+            broken.clone(),
+            invalid_video.clone(),
+        ],
+        false,
+    )?;
+    wait(&mut d)?;
+    let report = &d.panel.files.import;
+    ensure!(
+        report.completed == 4 && report.total == 4 && report.added == 1 && report.reused() == 1,
+        "{} {} {} {:?}",
+        report.completed,
+        report.total,
+        report.added,
+        report.errors
+    );
+    ensure!(report.retry == [broken.clone(), invalid_video.clone()]);
+    ensure!(d.cfg.imports.len() == 1 && fs::read(&d.cfg.imports[0])? == fs::read(&sample.file)?);
+    d.studio_action("report")?;
+    d.main.wake();
+    snapshot(&mut d, "failed-imports.png")?;
+    let fixed = fixture_gif(&d.data, &[7, 8])?;
+    fs::copy(fixed.file, &broken)?;
+    let builtin = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui/videos/ningning-bridal.mp4");
+    let video = builtin.is_file();
+    if video {
+        fs::copy(&builtin, &invalid_video)?;
+    }
+    click(&mut d, "studio", "retry")?;
+    wait(&mut d)?;
+    let report = &d.panel.files.import;
+    ensure!(
+        report.completed == 2
+            && report.added == 1 + usize::from(video)
+            && report.errors.len() == usize::from(!video),
+        "{:?}",
+        report.errors
+    );
+    ensure!(d.cfg.imports.len() == 2 + usize::from(video));
+    ensure!(Config::read(&d.data)?.imports == d.cfg.imports);
+    ensure!(fs::read_dir(imports::folder(&d.data)?)?.count() == d.cfg.imports.len());
+    if !video {
+        return Ok(());
+    }
+    let id = d
+        .walls
+        .iter()
+        .find(|w| w.kind == "video" && w.source == "import")
+        .context("imported video")?
+        .id
+        .clone();
+    d.cfg.studio.hover = true;
+    d.panel.jump(0);
+    d.dirty = true;
+    d.main.wake();
+    d.render()?;
+    let [x, y, w, h] = d.panel.hits[&(d.main.hwnd.0 as usize)]
+        .iter()
+        .find(|v| v.name == "select" && v.id == id)
+        .context("video not above fold")?
+        .area;
+    d.panel.mouse = [x + w / 2., y + h / 2.];
+    d.update_library();
+    ensure!(d.hover_delay().is_some() && d.panel.files.hover.is_none());
+    let start = Instant::now();
+    while d.panel.files.hover.is_none() {
+        d.update_library();
+        ensure!(start.elapsed() < Duration::from_secs(4));
+        std::thread::sleep(Duration::from_millis(8));
+    }
+    ensure!(
+        d.panel.files.hover.as_ref() == Some(&id) && d.gpu.images.contains_key(library::HOVER_KEY)
+    );
+    ensure!(d.player.is_none() && d.cfg.current.is_none());
+    d.panel.mouse = [0., 0.];
+    d.update_library();
+    ensure!(
+        d.hover.is_none()
+            && d.panel.files.hover.is_none()
+            && !d.gpu.images.contains_key(library::HOVER_KEY)
+    );
+    d.show_details(&id)?;
+    let start = Instant::now();
+    while !d.panel.files.details.contains_key(&id) {
+        d.update_library();
+        ensure!(start.elapsed() < Duration::from_secs(5));
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    ensure!(d.panel.files.details[&id]
+        .resolution
+        .is_some_and(|res| res.0 >= 3840));
+    Ok(())
+}
+
+#[test]
+#[ignore = "renders the built-in desktop templates with private virtual desktop windows"]
+fn gallery_roundtrip() -> Result<()> {
+    ensure!(!config::data_dir()?.join("settings.json").exists());
+    let _runtime = Runtime::new()?;
+    let mut d = Desk::new()?;
+    let h = d.main.hwnd;
+    let _parent = HiddenParent::new(h);
+    d.icons = None;
+    d.entries.clear();
+    d.walls.retain(|v| v.source != "system");
+    println!("Gallery snapshots at {}", d.data.display());
+    let draw = |d: &mut Desk| -> Result<()> {
+        d.main.wake();
+        d.dirty = true;
+        d.render()?;
+        ensure!(!unsafe { IsWindowVisible(h) }.as_bool());
+        Ok(())
+    };
+    d.panel.jump(view::STUDIO);
+    d.apply("moon")?;
+    d.panel.toast = None;
+    d.panel.jump(view::STUDIO);
+    let start = Instant::now();
+    while !["wind", "city", "moon"]
+        .iter()
+        .all(|key| d.gpu.images.contains_key(*key))
+    {
+        draw(&mut d)?;
+        ensure!(
+            start.elapsed() < Duration::from_secs(5),
+            "missing template thumbnail"
+        );
+        std::thread::sleep(Duration::from_millis(15));
+    }
+    d.main.wake();
+    snapshot(&mut d, "templates.png")?;
+    for template in ["work", "game", "night"] {
+        draw(&mut d)?;
+        click(&mut d, "studio", &format!("template|{template}"))?;
+    }
+    d.cfg.studio.profiles[0].rule.time = Some(510);
+    d.cfg.studio.profiles[1].rule.process = "steam.exe".into();
+    d.cfg.studio.profiles[2].rule.time = Some(1320);
+    draw(&mut d)?;
+    click(&mut d, "studio", "auto")?;
+    ensure!(d.cfg.studio.automation);
+    draw(&mut d)?;
+    click(&mut d, "studio", "use|2")?;
+    ensure!(d.cfg.studio.active.as_deref() == Some("夜间模式"));
+    d.panel.toast = None;
+    d.main.wake();
+    snapshot(&mut d, "desktop-profiles.png")?;
+    unsafe {
+        SetWindowPos(
+            h,
+            None,
+            0,
+            0,
+            (880. * native::scale()) as i32,
+            (610. * native::scale()) as i32,
+            SWP_NOZORDER | SWP_NOMOVE | SWP_NOACTIVATE,
+        )?;
+    }
+    draw(&mut d)?;
+    let actions = &d.panel.hits[&(h.0 as usize)];
+    for id in [
+        "use|0",
+        "replace|0",
+        "rename|0",
+        "delete|0",
+        "at|0",
+        "process|0",
+    ] {
+        let action = actions
+            .iter()
+            .rev()
+            .find(|hit| hit.id == id)
+            .with_context(|| format!("missing {id}"))?;
+        let [x, y, w, h] = action.area;
+        ensure!(
+            w >= 50.
+                && h >= 30.
+                && view::hit_at(actions, [x + w / 2., y + h / 2.]).is_some_and(|hit| hit.id == id)
+        );
+    }
+    d.main.wake();
+    snapshot(&mut d, "profiles-compact.png")?;
+    d.reset()
+}
+
+#[test]
+#[ignore = "exercises repeated graphics teardown with pending COM and video jobs"]
+fn shutdown_roundtrip() -> Result<()> {
+    let data = config::data_dir()?;
+    ensure!(!data.join("settings.json").exists());
+    let tiny = fixture_gif(&data, &[20])?;
+    println!("Hidden shutdown test at {}", data.display());
+    for round in 0..4 {
+        let _runtime = Runtime::new()?;
+        let mut d = Desk::new()?;
+        let hwnd = d.main.hwnd;
+        let _parent = HiddenParent::new(hwnd);
+        d.walls.retain(|w| w.source != "system");
+        d.panel.page = view::STUDIO;
+        d.panel.studio.tab = 0;
+        d.render()?;
+        let wall = d
+            .walls
+            .iter()
+            .find(|w| w.kind == "video")
+            .unwrap_or(&tiny)
+            .clone();
+        if !d.walls.iter().any(|w| w.id == wall.id) {
+            d.walls.push(wall.clone());
+        }
+        let (ready, started) = mpsc::channel();
+        let (done, exited) = mpsc::channel();
+        d.workers.spawn(move |closing| {
+            ready.send(()).unwrap();
+            while !closing.requested() {
+                std::thread::park_timeout(Duration::from_millis(1));
+            }
+            done.send(()).unwrap();
+        });
+        started.recv_timeout(Duration::from_secs(5))?;
+        d.scan();
+        d.panel
+            .tools
+            .graphics
+            .poll(true, hwnd.0 as usize, &mut d.workers);
+        d.show_details(&wall.id)?;
+        d.update_library();
+        d.import_walls(vec![tiny.file.clone()], false)?;
+        // Keep more thumbnails queued than can fit in the output channel.
+        for i in 0..5 {
+            d.thumbs
+                .requests
+                .try_send((format!("pending-{i}"), wall.file.clone()))?;
+        }
+        std::thread::sleep(Duration::from_millis([0, 5, 15, 40][round]));
+        let start = Instant::now();
+        drop(d);
+        ensure!(
+            exited.try_recv().is_ok(),
+            "worker survived manager shutdown"
+        );
+        ensure!(!unsafe { IsWindow(Some(hwnd)) }.as_bool());
+        native::unregister_test_class()?;
+        println!("Shutdown {} finished in {:?}", round + 1, start.elapsed());
     }
     Ok(())
 }

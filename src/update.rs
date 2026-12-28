@@ -3,7 +3,7 @@
 pub mod cache;
 pub mod install;
 pub mod media;
-mod net;
+pub(crate) mod net;
 use crate::config::UpdateSource;
 use anyhow::{ensure, Context, Result};
 use serde::Deserialize;
@@ -623,6 +623,7 @@ mod tests {
             assert_eq!(Config::read(&root)?.auto_install_updates, install);
         }
         fs::remove_file(path)?;
+        fs::remove_file(root.join("settings.previous.json"))?;
         fs::remove_dir(root)?;
         Ok(())
     }

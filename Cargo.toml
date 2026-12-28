@@ -1,6 +1,6 @@
 [package]
 name = "stardesk"
-version = "1.0.4"
+version = "1.1.0"
 edition = "2021"
 authors = ["NingMeng123"]
 description = "Windows 与 macOS 动态壁纸、桌面组件与图标分组"
@@ -13,7 +13,7 @@ crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "StarDeskEngine"
-path = "src/engine_main.rs"
+path = "src/engine.rs"
 test = false
 bench = false
 
@@ -31,6 +31,7 @@ png = "0.18"
 windows-numerics = "0.3"
 windows-core = "0.62"
 windows = { version = "0.62", features = [
+    "Win32_System_Power", "Win32_System_StationsAndDesktops", "Win32_System_Performance",
     "Win32_Networking_WinHttp", "Win32_Globalization", "Win32_Security_Cryptography",
     "Win32_Media_MediaFoundation","Win32_Media_Audio","Win32_Media_Multimedia",
     "Win32_System_Com_StructuredStorage", "Win32_System_Ole","Win32_System_Variant",

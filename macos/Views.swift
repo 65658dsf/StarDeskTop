@@ -11,7 +11,7 @@ extension View {
     }
 }
 
-private struct Picture: View {
+struct Picture: View {
     let wall: Wall
     let size: Int
     @State private var image: NSImage?
@@ -41,10 +41,8 @@ struct MainView: View {
             LinearGradient(colors: [Color(red: 0.12, green: 0.19, blue: 0.38),.indigo, .black],
                            startPoint: .topLeading, endPoint: .bottomTrailing)
             if let wall = desk.current {
-                if library && wall.video {
-                    PreviewPlayer(url: wall.url, paused: desk.paused && wall.id == desk.applied)
-                } else if library && wall.dynamic {
-                    AnimatedCover(url: wall.url, paused: desk.paused && wall.id == desk.applied).id(wall.path)
+                if library && wall.dynamic && desk.managerVisible {
+                    PreviewPlayer(url: wall.url, paused: desk.automaticPause != nil || (desk.paused && wall.id == desk.applied), fps: desk.previewRate).id(wall.path)
                 } else {
                     Picture(wall: wall, size: library ? 3840 : 1440).id(wall.path + String(library)).blur(radius: library ? 0 : 20)
                 }
@@ -68,6 +66,7 @@ struct MainView: View {
                         switch desk.page {
                         case .walls, .stars: browser
                         case .groups, .cards: cards
+                        case .studio: StudioView(desk: desk)
                         case .settings: SettingsView(desk: desk, updates: desk.updates)
                         }
                     }
@@ -75,6 +74,8 @@ struct MainView: View {
             }
         }.ignoresSafeArea().frame(minWidth: 920, minHeight: 625)
         .preferredColorScheme(.dark).tint(.indigo)
+        .sheet(item: $desk.detail) { WallDetails(desk: desk, wall: $0) }
+        .sheet(isPresented: $desk.welcome) { WelcomeView(desk: desk) }
         .alert("StarDesk", isPresented: Binding(get: { !desk.alert.isEmpty }, set: { if !$0 { desk.alert = "" } })) {
             Button("好") { desk.alert = "" }
         } message: { Text(desk.alert) }
@@ -113,12 +114,20 @@ struct MainView: View {
             Text(desk.page.rawValue).font(.system(size: 25, weight: .bold))
             Spacer()
             if library {
+                if !desk.importing.isEmpty || desk.fetchingDefaults {
+                    Button(desk.fetchingDefaults ? desk.downloadNotice : desk.importing) { desk.tab = 6; desk.page = .studio }
+                        .lineLimit(1).buttonStyle(.plain).font(.caption)
+                }
                 HStack {
                     Image(systemName: "magnifyingglass")
                     TextField("搜索壁纸", text: $desk.query).textFieldStyle(.plain).frame(width: 170)
                 }.padding(11).glass()
                 Button(action: desk.addWall) { Label(desk.busy ? "正在导入…" : "导入壁纸", systemImage: "plus") }
                     .buttonStyle(.borderedProminent).disabled(desk.busy).keyboardShortcut("o").controlSize(.large)
+            } else if desk.page == .cards {
+                Button("撤销布局", action: desk.undoLayout).disabled(desk.studio.history.isEmpty)
+                Button(desk.editing ? "完成编辑" : "编辑桌面") { desk.editing.toggle() }
+                Button(desk.hidden ? "显示全部" : "隐藏全部", action: desk.toggleHidden)
             } else if desk.page == .groups {
                 TextField("新分组名称", text: $groupName).frame(width: 120)
                 Button("新建分组") { desk.createGroup(groupName); groupName = "" }.disabled(groupName.isEmpty)
@@ -129,6 +138,7 @@ struct MainView: View {
     }
     var browser: some View {
         GeometryReader { geo in
+            let matching = desk.matching
             VStack(spacing: 18) {
                 Spacer(minLength: 0)
                 if let wall = desk.current {
@@ -140,8 +150,11 @@ struct MainView: View {
                 VStack(spacing: 14) {
                     HStack {
                         Text("我的壁纸").font(.title3.bold())
-                        Text("\(desk.matching.count)").foregroundStyle(.secondary)
+                        Text("\(matching.count)").foregroundStyle(.secondary)
                         Spacer()
+                        Picker("排序", selection: $desk.studio.order) {
+                            ForEach(WallSort.allCases, id: \.self) { Text($0.rawValue) }
+                        }.labelsHidden().frame(width: 110)
                         Picker("分类", selection: $desk.filter) {
                             ForEach(["全部","动态","静态","本地导入"], id: \.self) { Text($0) }
                         }.labelsHidden().pickerStyle(.segmented).frame(maxWidth: 270)
@@ -154,9 +167,9 @@ struct MainView: View {
                         if desk.walls.isEmpty {
                             if desk.fetchingDefaults { ProgressView("正在下载默认壁纸…").padding(30) }
                             else { Button("下载默认壁纸", action: desk.fetchDefaults).padding(30) }
-                        } else if desk.matching.isEmpty { Text("没有符合条件的壁纸").foregroundStyle(.secondary).padding(30) }
+                        } else if matching.isEmpty { Text("没有符合条件的壁纸").foregroundStyle(.secondary).padding(30) }
                         LazyVGrid(columns: [GridItem(.adaptive(minimum: 152, maximum: 288),spacing: 14)], spacing: 18) {
-                            ForEach(desk.matching) { wall in tile(wall) }
+                            ForEach(matching) { wall in tile(wall) }
                         }.padding(2)
                     }
                 }.padding(18).frame(height: min(geo.size.height - 108, libraryHeight)).glass()
@@ -168,7 +181,7 @@ struct MainView: View {
             VStack(alignment: .leading, spacing: 7) {
                 HStack {
                     Circle().fill(Color.mint).frame(width: 7, height: 7)
-                    Text(wall.id == desk.applied ? "正在使用" : "预览中")
+                    Text(wall.id == desk.applied ? (desk.paused ? "已暂停" : desk.automaticPause ?? "正在使用") : "预览中")
                     Text("·")
                     Text(wall.imported ? "本地导入" : "默认壁纸")
                 }
@@ -185,6 +198,7 @@ struct MainView: View {
                     }
                     Button(action: desk.restore) { Image(systemName: "arrow.uturn.backward") }.help("恢复原桌面")
                 }
+                Button { desk.detail = wall } label: { Image(systemName: "info.circle") }.help("详情与标签")
                 heart(wall)
                 Button { full = true } label: { Image(systemName: "arrow.up.left.and.arrow.down.right") }
             }.buttonStyle(.plain).font(.title3).padding(10).glass()
@@ -199,7 +213,7 @@ struct MainView: View {
     func tile(_ wall: Wall) -> some View {
         VStack {
             Button { desk.selected = wall.id } label: {
-                Picture(wall: wall, size: 512).aspectRatio(1.58, contentMode: .fit)
+                WallThumbnail(wall: wall, hoverEnabled: desk.studio.hover && desk.automaticPause == nil && desk.managerVisible).aspectRatio(1.58, contentMode: .fit)
                     .clipShape(RoundedRectangle(cornerRadius: 14))
                     .overlay(RoundedRectangle(cornerRadius: 14).stroke(.white.opacity(wall.id == desk.current?.id ? 0.95 : 0.16), lineWidth: 2))
                     .overlay(alignment: .topLeading) {
@@ -211,6 +225,8 @@ struct MainView: View {
         .contextMenu {
             Button("应用到桌面") { desk.apply(wall) }
             Button(desk.favorites.contains(wall.id) ? "取消收藏" : "收藏") { desk.star(wall) }
+            Button("壁纸详情与标签") { desk.detail = wall }
+            Button(desk.studio.playlist.items.contains(wall.id) ? "移出播放列表" : "加入播放列表") { desk.queue(wall.id) }
             Button("在访达中显示") { NSWorkspace.shared.activateFileViewerSelecting([wall.url]) }
             Divider()
             Button("移到废纸篓", role: .destructive) { desk.remove(wall) }
@@ -247,7 +263,7 @@ struct SettingsView: View {
                 }.pickerStyle(.segmented).frame(maxWidth: 460)
                 HStack {
                     Button("恢复原桌面", action: desk.restore)
-                    Button("隐藏所有组件") { for key in Array(desk.visible) { desk.toggle(key) } }
+                    Button(desk.hidden ? "恢复所有组件" : "隐藏所有组件", action: desk.toggleHidden)
                 }
                 Divider().padding(.vertical, 6)
                 Text("壁纸文件").font(.title2.bold())

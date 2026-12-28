@@ -21,6 +21,32 @@ fn number(reader: Option<&IWICMetadataQueryReader>, key: PCWSTR) -> u32 {
     }
 }
 
+fn frame_delay(reader: Option<&IWICMetadataQueryReader>) -> u32 {
+    let delay = number(reader, w!("/grctlext/Delay"));
+    if delay == 0 {
+        80
+    } else {
+        delay.clamp(2, 65535) * 10
+    }
+}
+
+/// Read logical size and variable frame duration without decoding every image.
+pub fn details(decoder: &IWICBitmapDecoder) -> Result<((u32, u32), u64)> {
+    unsafe {
+        let metadata = decoder.GetMetadataQueryReader()?;
+        let size = (
+            number(Some(&metadata), w!("/logscrdesc/Width")),
+            number(Some(&metadata), w!("/logscrdesc/Height")),
+        );
+        let mut total = 0u64;
+        for i in 0..decoder.GetFrameCount()? {
+            let meta = decoder.GetFrame(i)?.GetMetadataQueryReader().ok();
+            total += u64::from(frame_delay(meta.as_ref()));
+        }
+        Ok((size, total))
+    }
+}
+
 enum Disposal {
     Keep,
     Clear { x: u32, y: u32, w: u32, h: u32 },
@@ -78,12 +104,7 @@ impl Canvas {
             self.image.bytes.fill(0);
         }
         self.compose(x, y, &pixels, get(w!("/grctlext/Disposal")));
-        let delay = get(w!("/grctlext/Delay"));
-        Ok(if delay == 0 {
-            80
-        } else {
-            delay.clamp(2, 65535) * 10
-        })
+        Ok(frame_delay(meta.as_ref()))
     }
 
     fn compose(&mut self, x: u32, y: u32, frame: &Pixels, mode: u32) {

@@ -554,7 +554,12 @@ unsafe fn run(h: HWND, host: HWND, at: POINT, panel: Panel, _snapshot: &str) -> 
 
 // The shell exposes rename as a request for its host to start an inline edit.
 // Keep the existing extension, then let Explorer perform the undoable rename.
-pub(super) unsafe fn rename(h: HWND, host: HWND, item: &IShellItem, path: &Path) -> Result<bool> {
+pub(super) unsafe fn rename(
+    h: HWND,
+    host: HWND,
+    item: &IShellItem,
+    path: &Path,
+) -> Result<Outcome> {
     let is_dir = path.is_dir();
     let stem = if is_dir {
         path.file_name()
@@ -607,7 +612,7 @@ pub(super) unsafe fn rename(h: HWND, host: HWND, item: &IShellItem, path: &Path)
     drop(edit);
     let _ = ShowWindow(h, SW_HIDE);
     if value.is_empty() || value == stem {
-        return Ok(false);
+        return Ok(Outcome::Dismissed);
     }
     ensure!(
         !value.contains(['\\', '/', ':', '?', '*', '"', '<', '>', '|']) && !value.ends_with('.'),
@@ -622,9 +627,44 @@ pub(super) unsafe fn rename(h: HWND, host: HWND, item: &IShellItem, path: &Path)
     let op: IFileOperation = CoCreateInstance(&FileOperation, None, CLSCTX_INPROC_SERVER)?;
     op.SetOwnerWindow(host)?;
     op.SetOperationFlags(FOF_ALLOWUNDO | FOFX_ADDUNDORECORD)?;
+    // Keep an identity handle across a collision dialog. Explorer can change
+    // the final filename and shortcuts must stay shortcuts.
+    use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+    use windows::Win32::Storage::FileSystem::*;
+    let identity = std::fs::OpenOptions::new()
+        .access_mode(0)
+        .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+        .open(path)
+        .ok();
+    let requested = path.with_file_name(&value);
     op.RenameItem(item, &HSTRING::from(value), None)?;
     op.PerformOperations()?;
-    Ok(!op.GetAnyOperationsAborted()?.as_bool())
+    if op.GetAnyOperationsAborted()?.as_bool() {
+        return Ok(Outcome::Dismissed);
+    }
+    let actual = identity
+        .and_then(|f| {
+            let mut buf = vec![0u16; 32768];
+            let n = GetFinalPathNameByHandleW(
+                HANDLE(f.as_raw_handle()),
+                &mut buf,
+                FILE_NAME_NORMALIZED,
+            ) as usize;
+            if n == 0 || n >= buf.len() {
+                return None;
+            }
+            let name = String::from_utf16_lossy(&buf[..n]);
+            let name = Path::new(&name).file_name()?;
+            Some(path.with_file_name(name))
+        })
+        .unwrap_or(requested);
+    if actual != path && actual.exists() {
+        return Ok(Outcome::Renamed {
+            from: path.into(),
+            to: actual,
+        });
+    }
+    Ok(Outcome::Rescan)
 }
 
 #[test]

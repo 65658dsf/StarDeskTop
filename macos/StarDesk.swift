@@ -2,15 +2,71 @@ import SwiftUI
 import AppKit
 
 @MainActor
-final class Manager: NSObject, NSApplicationDelegate {
+final class Manager: NSObject, NSApplicationDelegate, NSMenuDelegate, NSWindowDelegate {
     let desk = Desk()
     private var main: NSWindow!
     private var tray: NSStatusItem!
     @objc func show() {
+        desk.managerVisible = true
+        if main.isMiniaturized { main.deminiaturize(nil) }
         main.makeKeyAndOrderFront(nil)
         NSApp.activate(ignoringOtherApps: true)
     }
     @objc func restore() { desk.restore() }
+    @objc func quick(_ sender: NSMenuItem) {
+        if let command = sender.representedObject as? String { desk.quick(command) }
+        if !desk.alert.isEmpty { show() }
+    }
+    @objc func useProfile(_ sender: NSMenuItem) {
+        guard let id = sender.representedObject as? String,
+              let item = desk.studio.profiles.first(where: { $0.id.uuidString == id }) else { return }
+        desk.switchTo(item)
+        if !desk.alert.isEmpty { show() }
+    }
+    @objc func openStudio() {
+        desk.page = .studio
+        desk.tab = 0
+        show()
+    }
+    @objc func editLayout() {
+        desk.page = .cards
+        desk.editing.toggle()
+        if desk.hidden { desk.toggleHidden() }
+        show()
+    }
+    func menuNeedsUpdate(_ menu: NSMenu) {
+        menu.removeAllItems()
+        menu.addItem(withTitle: "打开 StarDesk", action: #selector(show), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        for (command, title) in [("prev","上一张壁纸"), ("next","下一张壁纸"), ("random","随机壁纸"),
+                ("pause",desk.paused ? "继续播放" : "暂停播放"), ("hide",desk.hidden ? "显示组件" : "隐藏组件")] {
+            let item = menu.addItem(withTitle: title, action: #selector(quick(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = command
+        }
+        menu.addItem(withTitle: desk.editing ? "完成编辑" : "编辑桌面", action: #selector(editLayout), keyEquivalent: "").target = self
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "管理桌面方案", action: #selector(openStudio), keyEquivalent: "").target = self
+        for profile in desk.studio.profiles {
+            let item = menu.addItem(withTitle: profile.name, action: #selector(useProfile(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = profile.id.uuidString
+            item.state = profile.id == desk.studio.active ? .on : .off
+        }
+        menu.addItem(.separator())
+        menu.addItem(withTitle: "恢复原桌面", action: #selector(restore), keyEquivalent: "").target = self
+        menu.addItem(withTitle: "退出 StarDesk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+    }
+    func windowDidChangeOcclusionState(_ notification: Notification) {
+        desk.managerVisible = main.occlusionState.contains(.visible)
+    }
+    func windowWillClose(_ notification: Notification) {
+        desk.managerVisible = false
+        if desk.libraryReady { desk.flush() }
+    }
+    func applicationDidResignActive(_ notification: Notification) {
+        if desk.libraryReady && desk.saveTask != nil { desk.flush() }
+    }
     func applicationDidFinishLaunching(_ notification: Notification) {
         let bar = NSMenu()
         let appMenu = NSMenu()
@@ -28,14 +84,14 @@ final class Manager: NSObject, NSApplicationDelegate {
         tray = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         tray.button?.image = NSImage(systemSymbolName: "sparkles", accessibilityDescription: "StarDesk")
         let menu = NSMenu()
-        menu.addItem(withTitle: "打开 StarDesk", action: #selector(show), keyEquivalent: "").target = self
-        menu.addItem(withTitle: "恢复原桌面", action: #selector(restore), keyEquivalent: "").target = self
-        menu.addItem(.separator())
-        menu.addItem(withTitle: "退出 StarDesk", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        menu.delegate = self
+        menuNeedsUpdate(menu)
         tray.menu = menu
+        desk.showManager = { [weak self] in self?.show() }
         main = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 760),
                         styleMask: [.titled,.resizable,.closable,.miniaturizable,.fullSizeContentView],
                         backing: .buffered, defer: false)
+        main.delegate = self
         main.isReleasedWhenClosed = false
         main.title = "StarDesk"
         main.titlebarAppearsTransparent = true
@@ -48,13 +104,22 @@ final class Manager: NSObject, NSApplicationDelegate {
         show()
         if CommandLine.arguments.contains("--ui-test") {
             Task {
+                desk.walls = Library.read()
                 for page in Page.allCases {
                     desk.page = page
                     try? await Task.sleep(nanoseconds: 700_000_000)
                     precondition(main.isVisible && main.contentView!.bounds.width > 500)
                     main.displayIfNeeded()
                 }
-                print("Rendered all five navigation pages")
+                desk.page = .studio
+                for index in StudioView.tabs.indices {
+                    desk.tab = index
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    main.displayIfNeeded()
+                }
+                menuNeedsUpdate(menu)
+                precondition(menu.items.count > 8)
+                print("Rendered all pages and studio controls")
                 NSApp.terminate(nil)
             }
         } else { desk.start() }
@@ -96,7 +161,13 @@ final class Manager: NSObject, NSApplicationDelegate {
         if remember { prefs.set(behavior.rawValue, forKey: "exitBehavior") }
         return .terminateNow
     }
-    func applicationWillTerminate(_ notification: Notification) { desk.engine.stop() }
+    func applicationWillTerminate(_ notification: Notification) {
+        if desk.libraryReady { desk.flush() }
+        desk.shortcuts.clear()
+        desk.ticker?.invalidate()
+        desk.panels.closeAll()
+        desk.engine.stop()
+    }
 }
 
 @main
@@ -117,6 +188,7 @@ enum StarDesk {
             return
         }
         if args.contains("--self-test") {
+            try studioSelfTest()
             try await Library.selfTest()
             return
         }

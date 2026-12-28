@@ -3,75 +3,28 @@ import AVFoundation
 import AppKit
 import Darwin
 
-final class PlayerView: NSView {
-    private let player = AVQueuePlayer()
-    private var looper: AVPlayerLooper?
-    private let video = AVPlayerLayer()
-    private var path = ""
-    override init(frame: NSRect) {
-        super.init(frame: frame)
-        wantsLayer = true
-        video.videoGravity = .resizeAspectFill
-        video.player = player
-        layer?.addSublayer(video)
-    }
-    required init?(coder: NSCoder) { nil }
-    override func layout() {
-        super.layout()
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        video.frame = bounds
-        CATransaction.commit()
-    }
-    func load(_ url: URL, muted: Bool, paused: Bool) {
-        if path != url.path {
-            path = url.path
-            looper?.disableLooping()
-            player.removeAllItems()
-            looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
-        }
-        player.isMuted = muted
-        if paused { player.pause() } else { player.play() }
-    }
-    deinit { player.pause() }
-}
-
 struct PreviewPlayer: NSViewRepresentable {
     let url: URL
     let paused: Bool
-    func makeNSView(context: Context) -> PlayerView { PlayerView(frame: .zero) }
-    func updateNSView(_ view: PlayerView, context: Context) {
-        view.load(url, muted: true, paused: paused)
+    let fps: Int
+    @MainActor final class Coordinator {
+        var stream: FrameStream?
     }
-}
-
-final class CoverView: NSView {
-    private let imageView = NSImageView()
-    init(url: URL) {
-        super.init(frame: .zero)
-        wantsLayer = true
-        layer?.masksToBounds = true
-        imageView.image = NSImage(contentsOf: url)
-        imageView.imageScaling = .scaleAxesIndependently
-        imageView.animates = true
-        addSubview(imageView)
+    func makeCoordinator() -> Coordinator { Coordinator() }
+    func makeNSView(context: Context) -> FrameSurface { FrameSurface(screen: .zero, canvas: .zero) }
+    func updateNSView(_ view: FrameSurface, context: Context) {
+        if context.coordinator.stream?.url != url {
+            context.coordinator.stream?.stop()
+            let stream = FrameStream(url)
+            stream.surfaces = [view]
+            context.coordinator.stream = stream
+        }
+        context.coordinator.stream?.start(muted: true, pause: paused, fps: fps)
     }
-    required init?(coder: NSCoder) { nil }
-    override func layout() {
-        super.layout()
-        guard let size = imageView.image?.size, size.width > 0, size.height > 0 else { return }
-        let scale = max(bounds.width / size.width, bounds.height / size.height)
-        let w = size.width * scale, h = size.height * scale
-        imageView.frame = NSRect(x: (bounds.width - w)/2, y: (bounds.height - h)/2, width: w, height: h)
+    static func dismantleNSView(_ view: FrameSurface, coordinator: Coordinator) {
+        coordinator.stream?.stop()
+        coordinator.stream = nil
     }
-    func setPaused(_ paused: Bool) { imageView.animates = !paused }
-}
-
-struct AnimatedCover: NSViewRepresentable {
-    let url: URL
-    let paused: Bool
-    func makeNSView(context: Context) -> CoverView { CoverView(url: url) }
-    func updateNSView(_ view: CoverView, context: Context) { view.setPaused(paused) }
 }
 
 enum ExitBehavior: String, CaseIterable {
@@ -114,12 +67,20 @@ final class Desktop: NSObject, NSApplicationDelegate {
     var muted: Bool
     var paused = false
     var screens: [NSWindow] = []
+    private var feeds = [FrameStream]()
+    private var plan = EnginePlan()
+    private let energy = EnergySensor()
+    private var poll: Timer?
     init(_ source: URL, muted: Bool) {
         self.source = source
         self.muted = muted
     }
     func applicationDidFinishLaunching(_ notification: Notification) {
+        if let raw = ProcessInfo.processInfo.environment["STARDESK_PLAN"] { configure(raw, initial: true) }
         rebuild()
+        poll = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.update() }
+        }
         DispatchQueue.global(qos: .utility).async {
             while let instruction = readLine() {
                 if instruction.hasPrefix("keep ") {
@@ -133,7 +94,9 @@ final class Desktop: NSObject, NSApplicationDelegate {
                     case "sound": self.muted = false
                     case "pause": self.paused = true
                     case "play": self.paused = false
-                    default: break
+                    default:
+                        if instruction.hasPrefix("plan ") { self.configure(String(instruction.dropFirst(5))) }
+
                     }
                     self.update()
                 }
@@ -142,50 +105,90 @@ final class Desktop: NSObject, NSApplicationDelegate {
         }
     }
     func applicationDidChangeScreenParameters(_ notification: Notification) { rebuild() }
+    private func configure(_ message: String, initial: Bool = false) {
+        guard let bytes = Data(base64Encoded: message),
+              let next = try? JSONDecoder().decode(EnginePlan.self, from: bytes) else { return }
+        let changed = next.mode != plan.mode || next.paths != plan.paths
+        plan = next
+        if changed && !initial { rebuild() }
+    }
     func rebuild() {
+        let previous = feeds
+        previous.forEach { $0.surfaces.removeAll() }
+        feeds.removeAll()
         screens.forEach { $0.close() }
-        screens = NSScreen.screens.map { screen in
-            let w = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
-            w.isReleasedWhenClosed = false
-            w.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
-            w.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
-            w.ignoresMouseEvents = true
-            w.hasShadow = false
-            w.backgroundColor = .black
-            if Library.videos.contains(source.pathExtension.lowercased()) {
-                w.contentView = PlayerView(frame: w.contentLayoutRect)
-            } else {
-                w.contentView = CoverView(url: source)
+        screens.removeAll()
+        let displays = NSScreen.screens
+        let canvas = displays.reduce(CGRect.null) { $0.union($1.frame) }
+        for (i, screen) in displays.enumerated() {
+            if i > 0 && plan.mode == .primary { continue }
+            var url = source
+            if plan.mode == .separate {
+                if let path = plan.paths[Monitor.identifier(screen)], Library.fm.fileExists(atPath: path) {
+                    url = URL(fileURLWithPath: path)
+                } else if i > 0 { continue }
             }
-            w.setFrame(screen.frame, display: true)
-            w.orderFrontRegardless()
-            return w
+            let window = NSWindow(contentRect: screen.frame, styleMask: .borderless, backing: .buffered, defer: false)
+            window.isReleasedWhenClosed = false
+            window.level = .init(rawValue: Int(CGWindowLevelForKey(.desktopWindow)) + 1)
+            window.collectionBehavior = [.canJoinAllSpaces, .stationary, .ignoresCycle]
+            window.ignoresMouseEvents = true
+            window.hasShadow = false
+            window.backgroundColor = .black
+            let surface = FrameSurface(screen: screen.frame, canvas: plan.mode == .span ? canvas : screen.frame)
+            window.contentView = surface
+            window.setFrame(screen.frame, display: true)
+            window.orderFrontRegardless()
+            screens.append(window)
+            if let feed = feeds.first(where: { $0.url == url }) {
+                feed.surfaces.append(surface)
+            } else {
+                let feed = previous.first { $0.url == url } ?? FrameStream(url)
+                feed.surfaces = [surface]
+                feeds.append(feed)
+            }
         }
+        for feed in previous where feed.surfaces.isEmpty { feed.stop() }
         update()
     }
     func update() {
-        for (index, screen) in screens.enumerated() {
-            (screen.contentView as? PlayerView)?.load(source, muted: muted || index > 0, paused: paused)
-            (screen.contentView as? CoverView)?.setPaused(paused)
+        let status = energy.sample(plan.policy)
+        let fps = plan.policy.rate(preview: false, onBattery: status.battery)
+        for (index, feed) in feeds.enumerated() {
+            feed.start(muted: muted || index > 0, pause: paused || status.reason != nil, fps: fps)
         }
     }
 }
 
 final class Engine {
+    var plan = EnginePlan() {
+        didSet { if oldValue != plan { send("plan " + message) } }
+    }
+    private var message: String { (try? JSONEncoder().encode(plan).base64EncodedString()) ?? "" }
     private var writer: FileHandle?
     private var process: Process?
     private var pid: Int32 = 0
     private var path = ""
     var running: Bool { writer != nil && pid > 1 && (process?.isRunning ?? (Darwin.kill(pid, 0) == 0)) }
 
-    func play(_ wall: Wall, muted: Bool) throws {
-        guard let exe = Bundle.main.executableURL, Library.fm.fileExists(atPath: wall.path) else { throw Library.Problem.unsupported }
+    func play(_ wall: Wall, muted: Bool, plan next: EnginePlan) throws {
+        guard let exe = Bundle.main.executableURL, Library.fm.isReadableFile(atPath: wall.path) else { throw Library.Problem.unsupported }
+        if running && path == wall.path {
+            plan = next
+            send(muted ? "mute" : "sound")
+            send("play")
+            return
+        }
         let child = Process(), pipe = Pipe()
         child.executableURL = exe
         child.arguments = ["--desktop", wall.path, muted ? "mute" : "sound"]
+        var environment = ProcessInfo.processInfo.environment
+        environment["STARDESK_PLAN"] = try JSONEncoder().encode(next).base64EncodedString()
+        child.environment = environment
         child.standardInput = pipe
         try child.run()
         stop()
+        plan = next
         writer = pipe.fileHandleForWriting
         pid = child.processIdentifier
         process = child
@@ -236,6 +239,7 @@ final class Engine {
         writer = handle
         pid = session.pid
         path = session.path
+        send("plan " + message)
         send(muted ? "mute" : "sound")
         return session.paused
     }

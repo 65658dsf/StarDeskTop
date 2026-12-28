@@ -28,6 +28,7 @@ struct Video {
     start: Option<Instant>,
     target: (u32, u32),
     next_color: Instant,
+    next_sample: Option<Instant>,
     paused: Option<Instant>,
     position: u32,
     looped: bool,
@@ -56,24 +57,39 @@ impl Video {
             start: None,
             target,
             next_color: Instant::now(),
+            next_sample: None,
             paused: None,
             position: 0,
             looped: false,
         })
     }
-    fn tick(&mut self, g: &Gpu, texture: &mut Texture) -> Result<bool> {
-        let time = match self
-            .decoder
-            .advance(&g.ctx, self.start.map(|t| t.elapsed()))?
-        {
+    fn tick(
+        &mut self,
+        g: &Gpu,
+        texture: &mut Texture,
+        gate: &mut crate::display::Limiter,
+        rate: u8,
+    ) -> Result<bool> {
+        let now = Instant::now();
+        if self.next_sample.is_some_and(|due| now < due) {
+            return Ok(false);
+        }
+        self.next_sample = None;
+        let time = match self.decoder.advance(
+            &g.ctx,
+            self.start.map(|t| now.saturating_duration_since(t)),
+            |t| gate.accept(t, rate),
+        )? {
             Update::Frame(time) => time,
             Update::End => {
                 self.looped = true;
+                *gate = Default::default();
                 self.start = None;
                 return Ok(false);
             }
+            Update::Skipped => return Ok(false),
             Update::Wait(delay) => {
-                debug_assert!(!delay.is_zero());
+                self.next_sample = now.checked_add(delay);
                 return Ok(false);
             }
         };
@@ -101,6 +117,7 @@ struct Animation {
     decoder: IWICBitmapDecoder,
     canvas: Option<crate::gif_canvas::Canvas>,
     next: Instant,
+    paused: Option<Instant>,
     index: u32,
     count: u32,
     delay: u32,
@@ -134,6 +151,9 @@ pub struct Background {
     pub frames: u64,
     pub position: u32,
     pub ended: bool,
+    pub loop_end: Option<u32>,
+    pub fps: u8,
+    gate: crate::display::Limiter,
 }
 impl Background {
     pub fn open(g: &Gpu, wall: Option<&Wall>) -> Result<Self> {
@@ -148,6 +168,9 @@ impl Background {
             frames: 0,
             position: 0,
             ended: false,
+            loop_end: None,
+            fps: 0,
+            gate: Default::default(),
         };
         out.tex.upload(
             g,
@@ -189,6 +212,7 @@ impl Background {
                         index: 0,
                         count,
                         next: Instant::now(),
+                        paused: None,
                         delay: 80,
                     };
                     animation.display(g, &mut out.tex)?;
@@ -205,6 +229,19 @@ impl Background {
         }
         Ok(out)
     }
+    pub fn miniature(g: &Gpu, wall: &Wall) -> Result<Self> {
+        let mut bg = Self::open(g, Some(wall))?;
+        if let Some(v) = &mut bg.video {
+            let (w, h) = v.decoder.size;
+            let k = gpu::pixel_scale(w, h, 396)?;
+            bg.fps = 15;
+            v.target = (
+                ((w as f32 * k).round() as u32).max(1),
+                ((h as f32 * k).round() as u32).max(1),
+            );
+        }
+        Ok(bg)
+    }
     fn open_scene(&mut self, g: &Gpu, path: &Path) -> Result<()> {
         match scene::open(path)? {
             scene::Preview::Video(member) => {
@@ -214,7 +251,7 @@ impl Background {
                     compatible: false,
                 };
                 let mut video = Video::open(g, &source)?;
-                if video.tick(g, &mut self.tex)? {
+                if video.tick(g, &mut self.tex, &mut self.gate, self.fps)? {
                     self.frames = 1;
                 }
                 self.video = Some(video);
@@ -233,11 +270,19 @@ impl Background {
             return;
         }
         self.paused = on;
+        if let Some(f) = &mut self.gif {
+            if on {
+                f.paused = Some(Instant::now());
+            } else if let Some(at) = f.paused.take() {
+                f.next += at.elapsed();
+            }
+        }
         if let Some(v) = &mut self.video {
             if on {
                 v.paused = Some(Instant::now());
             } else if let (Some(at), Some(start)) = (v.paused.take(), v.start.as_mut()) {
                 *start += at.elapsed();
+                v.next_sample = None;
             }
         }
     }
@@ -253,13 +298,17 @@ impl Background {
                 v.decoder.seek(Duration::ZERO)?;
             }
             v.start = None;
+            v.next_sample = None;
             v.looped = false;
         }
         if let Some(f) = &mut self.gif {
             f.index = 0;
             f.next = Instant::now();
+            f.paused = self.paused.then_some(f.next);
         }
+        self.gate = Default::default();
         self.ended = false;
+        self.loop_end = None;
         self.frames = 0;
         self.position = 0;
         Ok(())
@@ -268,8 +317,35 @@ impl Background {
     pub fn release_decoder(&mut self) {
         self.video = None;
     }
+    pub fn still(&self) -> bool {
+        self.source.is_none() && self.gif.is_none()
+    }
+    pub fn frame_interval_ms(&self) -> u32 {
+        // Only the video compatibility encoder is capped at 30 FPS. A GIF
+        // can legitimately have a 20 ms frame followed by a long one.
+        if self.gif.is_some() {
+            1
+        } else {
+            32
+        }
+    }
     pub fn animated(&self) -> bool {
         (self.gif.is_some() || self.source.is_some()) && !self.paused
+    }
+    /// Time until the next sample is due. Window messages wake the manager
+    /// immediately, so a long frame never blocks input or a policy change.
+    pub fn frame_delay(&self, now: Instant) -> Option<u32> {
+        if !self.animated() {
+            return None;
+        }
+        let due = self
+            .gif
+            .as_ref()
+            .map(|f| f.next)
+            .or_else(|| self.video.as_ref().and_then(|v| v.next_sample));
+        Some(due.map_or(1, |at| {
+            at.saturating_duration_since(now).as_millis().clamp(1, 500) as u32
+        }))
     }
     pub fn update(&mut self, g: &Gpu) -> Result<bool> {
         if self.paused {
@@ -287,7 +363,7 @@ impl Background {
             }
         }
         if let Some(v) = &mut self.video {
-            let changed = v.tick(g, &mut self.tex)?;
+            let changed = v.tick(g, &mut self.tex, &mut self.gate, self.fps)?;
             self.ended = v.looped;
             self.position = v.position;
             if changed {
@@ -300,6 +376,7 @@ impl Background {
                 if self.frames > 0 {
                     f.index = (f.index + 1) % f.count;
                     if f.index == 0 {
+                        self.loop_end = Some(self.position.saturating_add(f.delay));
                         self.ended = true;
                     }
                 }
@@ -310,11 +387,29 @@ impl Background {
                 };
                 f.display(g, &mut self.tex)?;
                 self.frames += 1;
-                return Ok(true);
+                return Ok(self
+                    .gate
+                    .accept(Duration::from_millis(self.position.into()), self.fps));
             }
         }
         Ok(false)
     }
+}
+
+pub fn video_cover(path: &Path, gpu: &mut Option<Gpu>) -> Result<Pixels> {
+    if gpu.is_none() {
+        *gpu = Some(Gpu::new()?);
+    }
+    let g = gpu.as_ref().unwrap();
+    let wall = crate::wallpaper::load(path, "import")?;
+    let mut bg = Background::miniature(g, &wall)?;
+    for _ in 0..40 {
+        if bg.update(g)? {
+            return g.readback(&bg.tex.tex, 0);
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    anyhow::bail!("没有可解码的视频帧")
 }
 
 pub fn thumbnail(path: &Path) -> Result<Pixels> {

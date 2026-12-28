@@ -7,13 +7,22 @@ use std::{
 };
 use windows::{core::HSTRING, Win32::Storage::FileSystem::*};
 
+mod studio;
+pub use studio::*;
+
 pub const CARD_TITLE: &str = "自定义卡片";
-pub const WIDGETS: [(&str, i32, i32, i32, i32); 5] = [
+pub const WIDGETS: [(&str, i32, i32, i32, i32); 11] = [
     ("clock", 296, 150, 0, 0),
     ("calendar", 296, 304, 0, 166),
     ("system", 296, 272, 0, 486),
     ("note", 296, 222, 314, 0),
     ("custom", 296, 272, 314, 238),
+    ("weather", 296, 196, 628, 0),
+    ("todo", 296, 252, 628, 212),
+    ("countdown", 296, 198, 628, 480),
+    ("pomodoro", 296, 198, 942, 0),
+    ("music", 296, 161, 942, 214),
+    ("gpu", 296, 173, 942, 391),
 ];
 
 pub const GROUP_COLUMNS: usize = 4;
@@ -113,6 +122,7 @@ pub struct Tile {
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
+    pub studio: Studio,
     pub imports: Vec<PathBuf>,
     /// Also remember the last library outside Wallpapers, in case it is deleted.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -155,6 +165,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            studio: Studio::default(),
             imports: vec![],
             initialized_defaults: None,
             favorites: vec![],
@@ -193,7 +204,15 @@ pub fn data_dir() -> Result<PathBuf> {
     let p =
         PathBuf::from(env::var_os("LOCALAPPDATA").context("缺少用户数据目录")?).join("StarDesk");
     let p = if cfg!(test) {
-        env::current_dir()?.join(format!(".tools/test-{}", std::process::id()))
+        // A long test run can reuse a PID. Never load an earlier run's profile.
+        static RUN: std::sync::OnceLock<u128> = std::sync::OnceLock::new();
+        let run = RUN.get_or_init(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        });
+        env::current_dir()?.join(format!(".tools/test-{}-{run}", std::process::id()))
     } else {
         p
     };
@@ -225,27 +244,128 @@ impl Config {
     pub fn pinned_groups(&self) -> impl Iterator<Item = &str> {
         self.widgets.iter().filter_map(|k| group_name(k))
     }
-    pub fn read(data: &Path) -> Result<Self> {
-        let p = data.join("settings.json");
-        if !p.exists() {
-            return Ok(Self::default());
-        }
-        let mut cfg: Self = serde_json::from_slice(&fs::read(&p)?)
-            .with_context(|| format!("无法读取 {}，请检查配置内容", p.display()))?;
-        // Migrate older preferences without re-enabling updates for users who opted out.
+    fn decode(bytes: &[u8]) -> Result<Self> {
+        let mut cfg: Self = serde_json::from_slice(bytes)?;
         cfg.auto_install_updates &= cfg.auto_update_check;
+        cfg.validate()?;
         Ok(cfg)
     }
+    #[cfg(test)]
+    pub fn read(data: &Path) -> Result<Self> {
+        let path = data.join("settings.json");
+        if !path.try_exists()? {
+            return Ok(Self::default());
+        }
+        Self::decode(&read_limited(&path)?)
+            .with_context(|| format!("无法读取 {}，请检查配置内容", path.display()))
+    }
+    /// Only recover parse errors. An unreadable profile must not be replaced.
+    pub fn recover(data: &Path) -> Result<(Self, Option<String>)> {
+        let path = data.join("settings.json");
+        if !path.try_exists()? {
+            return Ok((Self::default(), None));
+        }
+        let raw = read_limited(&path)?;
+        match Self::decode(&raw) {
+            Ok(cfg) => {
+                // The rolling previous file changes after every save. Keep the
+                // original bytes, including unknown keys, for a one-time rollback.
+                #[derive(Deserialize)]
+                struct Header {
+                    studio: Option<serde::de::IgnoredAny>,
+                }
+                let original = data.join("settings.before-studio.json");
+                if !original.try_exists()?
+                    && serde_json::from_slice::<Header>(&raw)?.studio.is_none()
+                {
+                    atomic_with_flags(&original, &raw, MOVEFILE_WRITE_THROUGH)
+                        .context("无法保留升级前的配置，原文件未修改")?;
+                }
+                Ok((cfg, None))
+            }
+            Err(error) => {
+                let backup = read_limited(&data.join("settings.previous.json"))
+                    .ok()
+                    .and_then(|raw| Self::decode(&raw).ok());
+                let damaged = data.join(format!(
+                    "settings.damaged-{:032x}.json",
+                    windows::core::GUID::new()?.to_u128()
+                ));
+                atomic(&damaged, &raw).context("无法保留受损配置，已中止恢复")?;
+                let (cfg, msg) = if let Some(previous) = backup {
+                    (
+                        previous,
+                        "配置已损坏，已恢复上次可用的设置。原文件已保留。".to_string(),
+                    )
+                } else {
+                    (
+                        Self::default(),
+                        format!("{error}。原文件已保留，可从桌面方案导入备份。"),
+                    )
+                };
+                cfg.save(data)?;
+                Ok((cfg, Some(msg)))
+            }
+        }
+    }
     pub fn save(&self, data: &Path) -> Result<()> {
-        let tmp = data.join("settings.next");
-        fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        let path = data.join("settings.json");
+        let bytes = serde_json::to_vec_pretty(self)?;
+        anyhow::ensure!(bytes.len() <= MAX_SETTINGS, "设置大于 32 MiB，无法保存");
+        if path.try_exists()? {
+            let previous = read_limited(&path)?;
+            if previous == bytes {
+                return Ok(());
+            }
+            if Self::decode(&previous).is_ok() {
+                atomic(&data.join("settings.previous.json"), &previous)?;
+            }
+        } else {
+            atomic(&data.join("settings.previous.json"), &bytes)?;
+        }
+        atomic(&path, &bytes)
+    }
+}
+
+const MAX_SETTINGS: usize = 32 * 1024 * 1024;
+fn read_limited(path: &Path) -> Result<Vec<u8>> {
+    use std::io::Read;
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(MAX_SETTINGS as u64 + 1)
+        .read_to_end(&mut data)?;
+    anyhow::ensure!(data.len() <= MAX_SETTINGS, "配置文件大于 32 MiB");
+    Ok(data)
+}
+fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    atomic_with_flags(
+        path,
+        bytes,
+        MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+    )
+}
+fn atomic_with_flags(path: &Path, bytes: &[u8], flags: MOVE_FILE_FLAGS) -> Result<()> {
+    use std::io::Write;
+    let tmp = path.with_file_name(format!(
+        ".stardesk-{:032x}.tmp",
+        windows::core::GUID::new()?.to_u128()
+    ));
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        drop(file);
         unsafe {
             MoveFileExW(
                 &HSTRING::from(tmp.as_os_str()),
-                &HSTRING::from(data.join("settings.json").as_os_str()),
-                MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
-            )?
+                &HSTRING::from(path.as_os_str()),
+                flags,
+            )?;
         }
         Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
     }
+    result
 }

@@ -458,7 +458,7 @@ pub fn frame_pixels(
     }
 }
 
-type Label = (String, u16, u16, u16, u8);
+type Label = (String, u16, u16, u16, u8, u8);
 pub struct Backdrop {
     pub dim: f32,
     pub glass: bool,
@@ -466,11 +466,12 @@ pub struct Backdrop {
 }
 
 pub struct Gpu {
-    pub device: ID3D11Device,
-    pub ctx: ID3D11DeviceContext,
-    dc: ID2D1DeviceContext5,
-    pub wic: IWICImagingFactory,
-    write: IDWriteFactory,
+    // Rust drops fields in declaration order. Release every cached layout,
+    // document and brush while its drawing context and factory are still alive.
+    labels: HashMap<Label, IDWriteTextLayout>,
+    formats: HashMap<(u16, u8, u8), IDWriteTextFormat>,
+    svgs: HashMap<(String, u32), ID2D1SvgDocument>,
+    pub images: HashMap<String, (ID2D1Bitmap1, Instant)>,
     brush: ID2D1SolidColorBrush,
     bitmap_brush: ID2D1BitmapBrush1,
     vs: ID3D11VertexShader,
@@ -478,12 +479,14 @@ pub struct Gpu {
     sampler: ID3D11SamplerState,
     constants: ID3D11Buffer,
     panel_blend: ID3D11BlendState,
-    formats: HashMap<(u16, u8), IDWriteTextFormat>,
-    labels: HashMap<Label, IDWriteTextLayout>,
-    svgs: HashMap<(String, u32), ID2D1SvgDocument>,
+    write: IDWriteFactory,
+    pub wic: IWICImagingFactory,
+    dc: ID2D1DeviceContext5,
+    pub ctx: ID3D11DeviceContext,
+    pub device: ID3D11Device,
     icons: HashMap<String, String>,
-    pub images: HashMap<String, (ID2D1Bitmap1, Instant)>,
     pub fg: u32,
+    pub font: u8,
     scene: [f32; 28],
 }
 impl Gpu {
@@ -603,6 +606,7 @@ impl Gpu {
                 images: HashMap::new(),
                 icons: serde_json::from_str(include_str!("../ui/icons.json"))?,
                 fg: WHITE,
+                font: 0,
                 scene: [0.; 28],
             })
         }
@@ -679,6 +683,14 @@ impl Gpu {
                 w,
                 h,
             ];
+            self.bind_scene(s, tex);
+            self.ctx.OMSetBlendState(None, None, u32::MAX);
+            self.panel([0., 0., w, h], 0., 1.);
+            self.ctx.OMSetBlendState(&self.panel_blend, None, u32::MAX);
+        }
+    }
+    fn bind_scene(&self, s: &Screen, tex: &Texture) {
+        unsafe {
             let c = &self.ctx;
             c.OMSetRenderTargets(Some(&[Some(s.target.as_ref().unwrap().0.clone())]), None);
             c.RSSetViewports(Some(&[D3D11_VIEWPORT {
@@ -695,12 +707,28 @@ impl Gpu {
             let buffer = [Some(self.constants.clone())];
             c.VSSetConstantBuffers(0, Some(&buffer));
             c.PSSetConstantBuffers(0, Some(&buffer));
-            c.OMSetBlendState(None, None, u32::MAX);
-            self.panel([0., 0., w, h], 0., 1.);
-            self.ctx.OMSetBlendState(&self.panel_blend, None, u32::MAX);
         }
     }
-    pub fn widget_glass(&mut self, s: &Screen, tex: &Texture, follow: bool) -> Result<()> {
+
+    /// Reuse the page's wallpaper, mip chain, and lighting above the dimmed
+    /// controls. No readback or full-window blur texture is needed.
+    pub fn dialog_glass(&mut self, s: &Screen, tex: &Texture, area: Rect) -> Result<()> {
+        self.end()?;
+        self.bind_scene(s, tex);
+        unsafe {
+            self.ctx.OMSetBlendState(&self.panel_blend, None, u32::MAX);
+        }
+        self.panel(area, 24., 1.);
+        self.begin(s);
+        Ok(())
+    }
+    pub fn widget_glass(
+        &mut self,
+        s: &Screen,
+        tex: &Texture,
+        follow: bool,
+        theme: &crate::config::Theme,
+    ) -> Result<()> {
         let scale = s.dpi / 96.;
         let rect = crate::native::bounds(s.hwnd)?;
         let mut pt = POINT::default();
@@ -735,7 +763,12 @@ impl Gpu {
             w,
             h,
         ]);
-        self.panel([0., 0., s.width, s.height], 20., 1.);
+        // Zero is reserved by the shader for the backdrop pass.
+        let radius = (theme.radius() as f32).clamp(0.01, s.height.min(s.width).max(1.) * 0.5);
+        let level = theme.glass.unwrap_or(100) as f32 * 0.01;
+        self.scene[14] *= level;
+        self.scene[11] = level;
+        self.panel([0., 0., s.width, s.height], radius, 1.);
         Ok(())
     }
     pub fn panel(&mut self, r: Rect, radius: f32, alpha: f32) {
@@ -820,16 +853,28 @@ impl Gpu {
         if text.is_empty() || r[2] < 1. || r[3] < 1. {
             return;
         }
-        let key = (text.to_string(), size, r[2] as u16, r[3] as u16, flags);
+        let key = (
+            text.to_string(),
+            size,
+            r[2] as u16,
+            r[3] as u16,
+            flags,
+            self.font,
+        );
         unsafe {
             if !self.labels.contains_key(&key) {
                 if self.labels.len() >= 480 {
                     self.labels.clear();
                 }
-                let f = (size, flags);
+                let f = (size, flags, self.font);
                 if !self.formats.contains_key(&f) {
                     let Ok(fmt) = self.write.CreateTextFormat(
-                        w!("Microsoft YaHei UI"),
+                        match self.font {
+                            1 => w!("Segoe UI"),
+                            2 => w!("KaiTi"),
+                            3 => w!("SimSun"),
+                            _ => w!("Microsoft YaHei UI"),
+                        },
                         None,
                         if flags & 1 > 0 {
                             DWRITE_FONT_WEIGHT_BOLD

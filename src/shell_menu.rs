@@ -18,7 +18,14 @@ use windows::{
 pub enum Outcome {
     Dismissed,
     Rescan,
-    Wallpaper { action: &'static str, id: String },
+    Renamed {
+        from: std::path::PathBuf,
+        to: std::path::PathBuf,
+    },
+    Wallpaper {
+        action: &'static str,
+        id: String,
+    },
 }
 pub type Pending = mpsc::Receiver<Result<Outcome>>;
 #[test]
@@ -85,13 +92,8 @@ pub fn open(
     let host = host.0 as usize;
     let path = entry.path.clone();
     let icon = (compact(style) && !extended).then(|| entry.icon.clone());
-    on_menu_thread(main, move || {
-        let changed = unsafe { show(HWND(host as _), &path, at, extended, icon.as_deref())? };
-        Ok(if changed {
-            Outcome::Rescan
-        } else {
-            Outcome::Dismissed
-        })
+    on_menu_thread(main, move || unsafe {
+        show(HWND(host as _), &path, at, extended, icon.as_deref())
     })
 }
 
@@ -317,7 +319,7 @@ unsafe fn show(
     at: POINT,
     extended: bool,
     icon: Option<&str>,
-) -> Result<bool> {
+) -> Result<Outcome> {
     // Keep the .lnk itself. Resolving it here would act on the target instead.
     let path = std::path::absolute(path)?;
     let meta = path.metadata().context("目标已移动或删除，请重新扫描")?;
@@ -333,7 +335,7 @@ unsafe fn show(
             ensure!(matches!(result, Ok(0)), "精简菜单未能正确显示或取消");
             selected = result.unwrap_or(flyout::MORE);
             if selected == 0 {
-                return Ok(false);
+                return Ok(Outcome::Dismissed);
             }
             if selected == flyout::RENAME {
                 ensure!(IsWindow(Some(host)).as_bool());
@@ -376,7 +378,7 @@ unsafe fn show(
         let _ = RemoveWindowSubclass(owner.0, Some(forward), 1);
     }
     if selected == 0 || cfg!(test) {
-        return Ok(false);
+        return Ok(Outcome::Dismissed);
     }
     ensure!(IsWindow(Some(host)).as_bool());
     if commands.get("rename") == Some(&selected) {
@@ -384,7 +386,7 @@ unsafe fn show(
     }
     if commands.get("open") == Some(&selected) && IsUserAnAdmin().as_bool() {
         crate::desktop_icons::open_from_explorer(&path)?;
-        return Ok(false);
+        return Ok(Outcome::Dismissed);
     }
     ensure!((1..=0x7fff).contains(&selected));
     let offset = (selected - 1) as usize;
@@ -403,7 +405,7 @@ unsafe fn show(
     };
     if let Err(e) = shell.InvokeCommand((&info as *const CMINVOKECOMMANDINFOEX).cast()) {
         if e.code() == ERROR_CANCELLED.to_hresult() {
-            return Ok(false);
+            return Ok(Outcome::Dismissed);
         }
         return Err(e.into());
     }
@@ -412,9 +414,9 @@ unsafe fn show(
         .any(|key| commands.get(*key) == Some(&selected))
     {
         let _ = windows::Win32::System::Ole::OleFlushClipboard();
-        return Ok(false);
+        return Ok(Outcome::Dismissed);
     }
-    Ok(true)
+    Ok(Outcome::Rescan)
 }
 
 #[test]

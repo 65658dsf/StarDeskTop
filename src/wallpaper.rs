@@ -1,4 +1,6 @@
+mod catalog;
 use anyhow::{bail, ensure, Context, Result};
+pub use catalog::{refresh_defaults, Catalog};
 use serde::Serialize;
 use serde_json::Value;
 use std::{
@@ -29,6 +31,11 @@ pub struct Wall {
     pub project: Option<PathBuf>,
 }
 
+impl Wall {
+    pub fn local(&self) -> bool {
+        matches!(self.kind, "video" | "gif" | "image") && self.source != "system"
+    }
+}
 pub fn extension(p: &Path) -> String {
     p.extension()
         .unwrap_or_default()
@@ -359,6 +366,14 @@ impl Engine {
         Ok(())
     }
     pub fn catalogue(&self, defaults: &Path, imports: &[PathBuf]) -> Vec<Wall> {
+        self.scan(defaults, imports, &mut catalog::ProjectIndex::default())
+    }
+    fn scan(
+        &self,
+        defaults: &Path,
+        imports: &[PathBuf],
+        index: &mut catalog::ProjectIndex,
+    ) -> Vec<Wall> {
         let mut walls: Vec<Wall> = Vec::new();
         let mut seen = HashMap::<String, usize>::new();
         let mut add = |w: Wall| {
@@ -377,13 +392,8 @@ impl Engine {
                 add(w)
             }
         }
-        for asset in stardesk_core::defaults(defaults) {
-            if let Ok(mut w) = load(&asset.path, "builtin") {
-                w.id = asset.id.into();
-                w.title = asset.title.into();
-                w.preview = asset.preview;
-                add(w);
-            }
+        for w in catalog::defaults(defaults) {
+            add(w);
         }
         let mut roots = self
             .libraries
@@ -402,7 +412,7 @@ impl Engine {
                 .collect();
             files.sort();
             for p in files {
-                if let Ok(w) = project(&p, "workshop") {
+                if let Some(w) = index.get(&p) {
                     add(w)
                 }
             }

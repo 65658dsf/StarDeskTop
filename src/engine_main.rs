@@ -1,16 +1,5 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-// Native video playback, with a bounded frame stream for images and fallback.
-mod audio;
-#[allow(dead_code)]
-mod config;
-mod desktop_video;
-mod engine_control;
-mod memory;
-#[allow(dead_code)]
-mod mpkg;
-#[allow(dead_code)]
-mod native;
-mod video;
+//! Common playback loop used by the standalone binary and the isolated native tests.
+use crate::{audio, config, desktop_video, display, engine_control, memory, native, video};
 use anyhow::{ensure, Context, Result};
 use std::{
     fs::File,
@@ -148,6 +137,72 @@ impl Drop for Layer {
         }
     }
 }
+struct Layers {
+    bounds: Vec<RECT>,
+    items: Vec<Layer>,
+    check: Instant,
+}
+impl Layers {
+    fn new() -> Self {
+        Self {
+            bounds: vec![],
+            items: vec![],
+            check: Instant::now(),
+        }
+    }
+    fn update(
+        &mut self,
+        output: &display::Output,
+        video: &mut Option<desktop_video::Video>,
+    ) -> Result<bool> {
+        let detached = self
+            .items
+            .iter()
+            .any(|layer| !unsafe { IsWindow(Some(layer.0)) }.as_bool());
+        if !detached && Instant::now() < self.check {
+            return Ok(false);
+        }
+        self.check = Instant::now() + Duration::from_secs(2);
+        #[cfg(not(test))]
+        let bounds = output.rects(&display::displays());
+        #[cfg(test)]
+        let bounds = output.rects(&crate::engine_test::virtual_screens());
+        if !detached && self.bounds == bounds {
+            return Ok(false);
+        }
+        if let Some(v) = video {
+            v.discard_targets();
+        }
+        self.items.clear();
+        self.bounds.clear();
+        for rect in &bounds {
+            self.items.push(Layer(native::layer(
+                "player",
+                &config::Config::default(),
+                Some(*rect),
+            )?));
+        }
+        self.bounds = bounds;
+        Ok(true)
+    }
+    fn show(&self) {
+        for layer in &self.items {
+            unsafe {
+                let _ = ShowWindow(layer.0, SW_SHOWNOACTIVATE);
+            }
+        }
+    }
+    fn draw(&self, video: &mut Option<desktop_video::Video>, image: &Image) -> Result<()> {
+        for layer in &self.items {
+            if let Some(v) = video {
+                v.draw(layer.0)?;
+            } else {
+                image.draw(layer.0)?;
+            }
+        }
+        Ok(())
+    }
+}
 fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> Result<()> {
     let (tx, rx) = mpsc::channel();
     let commands =
@@ -174,7 +229,14 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
     let mut image = Image::new()?;
     let mut audio: Option<audio::Audio> = None;
     // Drop the Explorer child before decoder teardown, including error exits.
-    let mut layer = Layer(native::layer("player", &config::Config::default(), None)?);
+    let mut output = std::env::var("STARDESK_OUTPUT")
+        .ok()
+        .and_then(|v| serde_json::from_str::<display::Output>(&v).ok())
+        .unwrap_or_default();
+    let mut layers = Layers::new();
+    let mut sensor = display::Sensor::default();
+    let mut manual = false;
+    let mut limiter = display::Limiter::default();
     let mut shown = false;
     let mut start = Instant::now();
     let mut paused = None;
@@ -192,31 +254,41 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
-            if !IsWindow(Some(layer.0)).as_bool() {
-                layer.0 = native::layer("player", &config::Config::default(), None)?;
-                if shown {
-                    let _ = ShowWindow(layer.0, SW_SHOWNOACTIVATE);
-                    if let Some(v) = &mut video {
-                        v.draw(layer.0)?
-                    } else {
-                        image.draw(layer.0)?
-                    }
-                }
-            }
+        }
+        if layers.update(&output, &mut video)? && shown {
+            layers.show();
+            layers.draw(&mut video, &image)?;
         }
         while let Some((_, v)) = native::next() {
             if v["cmd"] == "paint" && shown {
-                if let Some(v) = &mut video {
-                    v.draw(layer.0)?
-                } else {
-                    image.draw(layer.0)?
-                }
+                layers.draw(&mut video, &image)?;
             }
             if v["cmd"] == "close" {
                 break 'run;
             }
         }
-        let mut sleep = Duration::from_millis(if paused.is_some() || still { 100 } else { 9 });
+        #[cfg(not(test))]
+        sensor.poll(output.power);
+        #[cfg(test)]
+        crate::engine_test::simulate_power(&mut sensor);
+        let should_pause =
+            manual || output.power.automatic(&sensor.current).is_some() || layers.items.is_empty();
+        if should_pause != paused.is_some() {
+            if should_pause {
+                paused = Some(Instant::now());
+            } else if let Some(at) = paused.take() {
+                start += at.elapsed();
+            }
+            if let Some(a) = &audio {
+                a.pause(should_pause);
+            }
+        }
+        let rate = output.power.rate(&sensor.current, false);
+        let mut sleep = Duration::from_millis(if paused.is_some() || still || muted {
+            100
+        } else {
+            9
+        });
         if paused.is_none() || !shown {
             if !muted && !tried && shown {
                 tried = true;
@@ -233,21 +305,34 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                 }
             }
             if let Some(v) = &mut video {
-                match v.decoder.advance(&v.ctx, shown.then(|| start.elapsed()))? {
+                match v
+                    .decoder
+                    .advance(&v.ctx, shown.then(|| start.elapsed()), |time| {
+                        limiter.accept(time, rate)
+                    })? {
                     video::Update::Frame(time) => {
+                        #[cfg(test)]
+                        crate::engine_test::note_frame(time)?;
                         if !shown {
-                            unsafe {
-                                let _ = ShowWindow(layer.0, SW_SHOWNOACTIVATE);
-                            }
+                            layers.show();
                             shown = true;
-                            start = Instant::now() - time;
+                            start = Instant::now()
+                                .checked_sub(time)
+                                .unwrap_or_else(Instant::now);
+                            if paused.is_some() {
+                                paused = Some(Instant::now());
+                            }
                         }
-                        v.draw(layer.0)?;
+                        for layer in &layers.items {
+                            v.draw(layer.0)?;
+                        }
                         sleep = Duration::ZERO;
                     }
+                    video::Update::Skipped => sleep = Duration::ZERO,
                     video::Update::Wait(delay) => sleep = sleep.min(delay),
                     video::Update::End => {
                         ensure!(shown, "No decodable video frames");
+                        limiter = display::Limiter::default();
                         start = Instant::now();
                         audio = None;
                         tried = false;
@@ -268,6 +353,9 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                         }
                     }
                     if next.is_none() {
+                        // A compatibility stream may still be growing. Retry
+                        // quickly until the next timestamp is available.
+                        sleep = sleep.min(Duration::from_millis(8));
                         file.seek(SeekFrom::Start(pos))?;
                     }
                 }
@@ -279,20 +367,22 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                                 still = true;
                             } else {
                                 file.seek(SeekFrom::Start(8))?;
+                                limiter = display::Limiter::default();
                                 start = Instant::now();
                                 audio = None;
                                 tried = false;
                             }
-                        } else {
+                        } else if limiter.accept(due, rate) {
                             image.decode()?;
                             if !shown {
-                                unsafe {
-                                    let _ = ShowWindow(layer.0, SW_SHOWNOACTIVATE);
-                                }
+                                layers.show();
                                 shown = true;
                                 start = Instant::now();
+                                if paused.is_some() {
+                                    paused = Some(start);
+                                }
                             }
-                            image.draw(layer.0)?;
+                            layers.draw(&mut video, &image)?;
                         }
                         next = None;
                         sleep = Duration::ZERO;
@@ -302,22 +392,19 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
                 }
             }
         }
+        #[cfg(test)]
+        if shown {
+            crate::engine_test::engine_report(&layers.bounds, paused.is_some(), rate)?;
+        }
         match rx.recv_timeout(sleep) {
             Ok(b'q') | Err(mpsc::RecvTimeoutError::Disconnected) => break,
-            Ok(b'p') if paused.is_none() => {
-                paused = Some(Instant::now());
-                if let Some(a) = &audio {
-                    a.pause(true);
-                }
+            Ok(b'p') => manual = true,
+            Ok(b'r') => manual = false,
+            Ok(code @ b'0'..=b'3') => {
+                output.mode = display::MODES[(code - b'0') as usize];
+                layers.check = Instant::now();
             }
-            Ok(b'r') => {
-                if let Some(at) = paused.take() {
-                    start += at.elapsed();
-                }
-                if let Some(a) = &audio {
-                    a.pause(false);
-                }
-            }
+            Ok(code @ 0x80..=0xbf) => output.power = config::Power::parse(code),
             Ok(b'm') => {
                 muted = true;
                 audio = None;
@@ -329,7 +416,7 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
             _ => {}
         }
     }
-    drop(layer);
+    drop(layers);
     drop(audio);
     drop(video);
     unsafe {
@@ -339,12 +426,16 @@ fn play(path: &Path, sound: Option<PathBuf>, mut muted: bool, direct: bool) -> R
     }
     Ok(())
 }
-fn start() -> Result<()> {
-    memory::limit(44_000_000)?;
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) fn start() -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let path = PathBuf::from(args.next().context("Missing stream")?);
     let muted = args.next().is_none_or(|v| v != "sound");
     let sound = args.next().map(PathBuf::from);
+    run(path, muted, sound)
+}
+pub(crate) fn run(path: PathBuf, muted: bool, sound: Option<PathBuf>) -> Result<()> {
+    memory::limit(44_000_000)?;
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
         CoInitializeEx(None, COINIT_APARTMENTTHREADED).ok()?;
@@ -366,10 +457,4 @@ fn start() -> Result<()> {
         CoUninitialize();
     }
     result
-}
-fn main() {
-    if let Err(e) = start() {
-        eprintln!("{e:#}");
-        std::process::exit(1);
-    }
 }

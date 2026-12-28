@@ -22,6 +22,7 @@ pub struct Decoder {
 }
 pub enum Update {
     Frame(Duration),
+    Skipped,
     Wait(Duration),
     End,
 }
@@ -86,6 +87,7 @@ impl Decoder {
         &mut self,
         ctx: &ID3D11DeviceContext,
         elapsed: Option<Duration>,
+        present: impl FnOnce(Duration) -> bool,
     ) -> Result<Update> {
         unsafe {
             if self.sample.is_none() {
@@ -116,6 +118,13 @@ impl Decoder {
                 .filter(|v| !v.is_zero())
             {
                 return Ok(Update::Wait(delay));
+            }
+            // The decoder must advance through interdependent video frames.
+            // Under a playback cap, skip the texture copy (or CPU upload) for
+            // samples which will never be displayed.
+            if !present(time) {
+                self.sample = None;
+                return Ok(Update::Skipped);
             }
             let (w, h) = self.size;
             let buffer = sample.GetBufferByIndex(0)?;

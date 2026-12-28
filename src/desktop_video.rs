@@ -25,7 +25,7 @@ struct Target {
 }
 
 pub struct Video {
-    target: Option<Target>,
+    targets: Vec<Target>,
     pub decoder: Decoder,
     pub ctx: ID3D11DeviceContext,
     vertex: ID3D11VertexShader,
@@ -75,7 +75,7 @@ impl Video {
                 Some(&mut sampler),
             )?;
             Ok(Self {
-                target: None,
+                targets: vec![],
                 decoder,
                 ctx,
                 device,
@@ -132,6 +132,12 @@ impl Video {
             })
         }
     }
+    pub fn discard_targets(&mut self) {
+        self.targets.clear();
+        unsafe {
+            self.ctx.Flush();
+        }
+    }
     pub fn draw(&mut self, window: HWND) -> Result<()> {
         unsafe {
             let mut rect = RECT::default();
@@ -140,16 +146,16 @@ impl Video {
             if size.0 <= 0 || size.1 <= 0 {
                 return Ok(());
             }
-            if self
-                .target
-                .as_ref()
-                .is_none_or(|t| t.window != window || t.size != size)
-            {
-                self.target = None;
+            self.targets
+                .retain(|t| t.window != window || t.size == size);
+            let index = if let Some(index) = self.targets.iter().position(|t| t.window == window) {
+                index
+            } else {
                 self.ctx.Flush();
-                self.target = Some(self.target(window, size)?);
-            }
-            let target = self.target.as_ref().unwrap();
+                self.targets.push(self.target(window, size)?);
+                self.targets.len() - 1
+            };
+            let target = &self.targets[index];
             let c = &self.ctx;
             let planes = &self.decoder.planes;
             c.OMSetRenderTargets(Some(&[Some(target.view.clone())]), None);
