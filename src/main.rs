@@ -2117,6 +2117,12 @@ impl Desk {
                 }
             }
             "paint" | "resize" | "active" if h == main => {
+                if name == "active"
+                    && matches!(self.panel.modal, Some(("city", _)))
+                    && self.panel.tools.position.error.is_some()
+                {
+                    self.panel.tools.position.refresh();
+                }
                 if name == "active" && self.panel.target() == view::SETTINGS {
                     self.autostart.begin(main, autostart::Request::Check);
                 }

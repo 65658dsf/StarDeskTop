@@ -55,7 +55,15 @@ impl Read for Response {
 
 pub fn request(host: &str, path: &str, post: Option<&str>, timeout: i32) -> Result<Response> {
     unsafe {
-        let agent = HSTRING::from(concat!("StarDesk/", env!("CARGO_PKG_VERSION")));
+        let agent = HSTRING::from(if host == "api.met.no" {
+            concat!(
+                "StarDesk/",
+                env!("CARGO_PKG_VERSION"),
+                " github.com/65658dsf/StarDeskTop"
+            )
+        } else {
+            concat!("StarDesk/", env!("CARGO_PKG_VERSION"))
+        });
         let session = Handle::new(WinHttpOpen(
             &agent,
             WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY,
@@ -86,6 +94,8 @@ pub fn request(host: &str, path: &str, post: Option<&str>, timeout: i32) -> Resu
         )?;
         let headers: Vec<u16> = if post.is_some() {
             "Content-Type: application/json\r\n"
+        } else if host == "api.met.no" {
+            "Accept: application/json\r\n"
         } else {
             "Cache-Control: no-cache\r\n"
         }

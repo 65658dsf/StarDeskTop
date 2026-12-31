@@ -21,22 +21,31 @@ impl Painter<'_, '_> {
                     self.g
                         .text([x, y + 68., w, 20.], &reading.summary, 12, 0, fg, 0.9);
                 } else {
-                    let prompt = weather
-                        .error
-                        .as_deref()
-                        .unwrap_or(if settings.city.is_empty() {
-                            "选择城市，查看当地天气"
-                        } else if self.m.cfg.widgets.iter().any(|v| v == "weather") {
-                            "正在查询天气…"
-                        } else {
+                    let prompt = weather.error.as_deref().unwrap_or(
+                        if !self.m.cfg.widgets.iter().any(|v| v == "weather") {
                             "启用组件后更新天气"
-                        });
+                        } else if weather.city.is_empty() && !settings.manual_weather {
+                            self.u
+                                .tools
+                                .position
+                                .error
+                                .unwrap_or("正在获取 Windows 位置…")
+                        } else if weather.city.is_empty() {
+                            "选择城市，查看当地天气"
+                        } else {
+                            "正在查询天气…"
+                        },
+                    );
                     self.g.text(
                         [x, y, w, 37.],
-                        if settings.city.is_empty() {
-                            "未设置城市"
+                        if weather.city.is_empty() {
+                            if settings.manual_weather {
+                                "未设置城市"
+                            } else {
+                                "自动定位"
+                            }
                         } else {
-                            &settings.city
+                            &weather.city
                         },
                         19,
                         1,
@@ -47,13 +56,16 @@ impl Painter<'_, '_> {
                 }
                 self.g.text(
                     [x, y + h - 27., w - 89., 25.],
-                    "Open-Meteo · GeoNames",
+                    weather
+                        .reading
+                        .as_ref()
+                        .map_or("Open-Meteo · MET Norway", |r| r.source),
                     10,
                     0,
                     fg,
                     0.74,
                 );
-                if !settings.city.is_empty() {
+                if !weather.city.is_empty() || !settings.manual_weather {
                     self.button(
                         [x + w - 88., y + h - 30., 28., 28.],
                         "studio",

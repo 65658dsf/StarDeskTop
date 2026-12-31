@@ -1,4 +1,6 @@
 use super::*;
+mod met;
+use crate::studio::places::{resolve, PLACES};
 use crate::update::net;
 use anyhow::Context;
 use serde_json::Value;
@@ -33,6 +35,7 @@ fn weather_code(n: u64) -> &'static str {
     }
 }
 pub struct Reading {
+    pub source: &'static str,
     pub place: String,
     pub temp: String,
     pub summary: String,
@@ -46,6 +49,7 @@ fn forecast(place: String, body: &Value) -> Result<Reading> {
         summary.push_str(&format!("   湿度 {v}%"));
     }
     Ok(Reading {
+        source: "Open-Meteo · GeoNames",
         place,
         temp: format!("{c:.0}°C"),
         summary,
@@ -71,7 +75,7 @@ fn geocode(city: &str) -> Result<Location> {
     let item = &geo["results"][0];
     let lat = item["latitude"]
         .as_f64()
-        .context("未找到城市，请尝试拼音或英文")?;
+        .context("未找到城市，请重新选择地点")?;
     let lon = item["longitude"].as_f64().context("未找到城市")?;
     Ok(Location {
         name: item["name"].as_str().unwrap_or(city).into(),
@@ -80,11 +84,7 @@ fn geocode(city: &str) -> Result<Location> {
     })
 }
 type Forecast = Result<(Location, Reading)>;
-fn fetch(city: &str, cached: Option<Location>) -> Forecast {
-    let place = match cached {
-        Some(place) => place,
-        None => geocode(city)?,
-    };
+fn open_meteo(place: &Location) -> Result<Reading> {
     let query = format!(
         "/v1/forecast?latitude={:.4}&longitude={:.4}&current=temperature_2m,relative_humidity_2m,weather_code&forecast_days=1",
         place.latitude, place.longitude
@@ -95,12 +95,24 @@ fn fetch(city: &str, cached: Option<Location>) -> Forecast {
         None,
         7000,
     )?)?)?;
-    let reading = forecast(place.name.clone(), &body)?;
+    forecast(place.name.clone(), &body)
+}
+fn fetch(city: &str, cached: Option<Location>) -> Forecast {
+    let place = match cached {
+        Some(place) => place,
+        None => geocode(city).context("地名查询失败，请检查网络或重新选城市")?,
+    };
+    let reading = with_backup(&place, open_meteo(&place))?;
     Ok((place, reading))
+}
+fn with_backup(place: &Location, primary: Result<Reading>) -> Result<Reading> {
+    primary
+        .or_else(|_| met::fetch(place))
+        .context("天气服务暂不可用，稍后会自动重试")
 }
 #[derive(Default)]
 pub struct Weather {
-    city: String,
+    pub city: String,
     point: Option<[i32; 2]>,
     pub reading: Option<Reading>,
     pub error: Option<String>,
@@ -128,7 +140,8 @@ impl Weather {
             self.reset();
             self.city = city.into();
             self.point = point;
-            self.location = point.map(|[lat, lon]| Location {
+            let resolved = point.or_else(|| resolve(city, None).and_then(|i| PLACES[i].point));
+            self.location = resolved.map(|[lat, lon]| Location {
                 name: city.into(),
                 latitude: f64::from(lat) / 10_000.,
                 longitude: f64::from(lon) / 10_000.,
@@ -200,6 +213,7 @@ mod tests {
                 longitude: 116.4,
             }),
             reading: Some(Reading {
+                source: "Open-Meteo",
                 place: "北京".into(),
                 temp: "10°C".into(),
                 summary: "晴".into(),
@@ -209,7 +223,15 @@ mod tests {
         state.refresh();
         assert!(state.next.is_none() && state.location.is_some() && state.reading.is_some());
         assert!(!state.poll("上海", None, false, 0));
-        assert!(state.location.is_none() && state.reading.is_none() && state.rx.is_none());
+        assert_eq!(state.location.unwrap().name, "上海");
+        assert!(state.reading.is_none() && state.rx.is_none());
+    }
+    #[test]
+    fn missing_district_point_is_resolved_before_geocoding() {
+        let mut state = Weather::default();
+        state.poll("安顺市 · 平坝区", None, true, 0);
+        let place = state.location.unwrap();
+        assert_eq!((place.latitude, place.longitude), (26.406, 106.2558));
     }
     #[test]
     fn coordinates_disambiguate_identical_names() {

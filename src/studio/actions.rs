@@ -484,14 +484,26 @@ impl Desk {
                 self.panel.studio.style_key = keys[i].0.into();
             }
             "style" => return self.style_action(arg),
+            "cityPrivacy" => native::location_settings()?,
+            "cityRetry" => self.panel.tools.position.refresh(),
             "city" => {
                 let settings = &self.cfg.studio;
                 self.panel.studio.city =
                     places::CityPicker::open(&settings.city, settings.city_point);
+                let picker = &mut self.panel.studio.city;
+                picker.automatic = !settings.manual_weather;
+                if picker.automatic {
+                    if let Some(found) = &self.panel.tools.position.nearby {
+                        picker.choose(found.index);
+                    }
+                    if self.panel.tools.position.error.is_some() {
+                        self.panel.tools.position.refresh();
+                    }
+                }
                 self.panel.group_scroll = 0.;
                 self.panel.modal = Some(("city", String::new()));
             }
-            "cityLevel" | "cityPick" | "cityReset" | "cityClear" | "citySave" => {
+            "cityLevel" | "cityPick" | "cityReset" | "cityClear" | "citySave" | "cityAuto" => {
                 ensure!(
                     matches!(self.panel.modal, Some(("city", _))),
                     "请先打开城市选择"
@@ -502,7 +514,20 @@ impl Desk {
                     "cityPick" => {
                         let i = index()?;
                         ensure!(picker.items.contains(&i), "请重新选择地点");
+                        picker.automatic = false;
                         picker.choose(i);
+                    }
+                    "cityAuto" => {
+                        let automatic = !picker.automatic;
+                        let settings = &self.cfg.studio;
+                        *picker = places::CityPicker::open(&settings.city, settings.city_point);
+                        picker.automatic = automatic;
+                        if automatic {
+                            if let Some(found) = &self.panel.tools.position.nearby {
+                                picker.choose(found.index);
+                            }
+                            self.panel.tools.position.refresh();
+                        }
                     }
                     "cityReset" => picker.browse(picker.level),
                     "cityClear" => {
@@ -510,14 +535,23 @@ impl Desk {
                         picker.clearing = true;
                     }
                     _ => {
-                        let (city, point) = picker.selection().context("请选择城市或区县")?;
                         let mut next = self.cfg.clone();
-                        next.studio.city = city;
-                        next.studio.city_point = point;
+                        ensure!(picker.can_save(&next.studio), "请选择城市或区县");
+                        next.studio.manual_weather = !picker.automatic;
+                        if !picker.automatic {
+                            if let Some((city, point)) = picker.selection() {
+                                next.studio.city = city;
+                                next.studio.city_point = point;
+                            }
+                        }
+                        if next.studio.city_point.is_none() {
+                            next.studio.city_point = places::resolve(&next.studio.city, None)
+                                .and_then(|i| places::PLACES[i].point);
+                        }
                         next.validate()?;
                         next.save(&self.data)?;
                         self.cfg = next;
-                        self.panel.tools.weather.reset();
+                        self.panel.tools.weather.refresh();
                         self.panel.modal = None;
                     }
                 }
@@ -557,7 +591,10 @@ impl Desk {
             }
             "timer" => self.panel.tools.timer_action(arg, &self.cfg.studio),
             "media" => crate::tools::media_command(arg)?,
-            "refreshWeather" => self.panel.tools.weather.refresh(),
+            "refreshWeather" => {
+                self.panel.tools.position.refresh();
+                self.panel.tools.weather.refresh();
+            }
             "backup" => return self.backup(true),
             "restore" => return self.backup(false),
             "report" => {

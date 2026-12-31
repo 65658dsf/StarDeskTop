@@ -131,6 +131,7 @@ fn city_picker_roundtrip() -> Result<()> {
     };
     d.studio_action("city")?;
     draw(&mut d, "country.png")?;
+    ensure!(d.panel.studio.city.automatic);
     pick(&mut d, "中国")?;
     draw(&mut d, "province.png")?;
     pick(&mut d, "北京市")?;
@@ -139,7 +140,7 @@ fn city_picker_roundtrip() -> Result<()> {
     draw(&mut d, "selected.png")?;
     click(&mut d, "studio", "citySave")?;
     let saved = Config::read(&d.data)?.studio;
-    ensure!(saved.city == "北京市 · 朝阳区" && saved.city_point.is_some());
+    ensure!(saved.manual_weather && saved.city == "北京市 · 朝阳区" && saved.city_point.is_some());
     d.studio_action("city")?;
     draw(&mut d, "reopen.png")?;
     click(&mut d, "citySearch", "")?;
@@ -160,11 +161,37 @@ fn city_picker_roundtrip() -> Result<()> {
     ensure!(d.cfg.studio == saved);
     d.studio_action("city")?;
     draw(&mut d, "cancel.png")?;
+    click(&mut d, "studio", "cityAuto")?;
+    d.cfg.widgets = vec!["weather".into()];
+    d.widget_sync()?;
+    d.panel.tools.position.test_fix = Some(Some((26.4059, 106.2561)));
+    draw(&mut d, "auto.png")?;
+    ensure!(d.panel.studio.city.automatic && d.cfg.studio.manual_weather);
+    ensure!(d.panel.studio.city.selection().unwrap().0 == "安顺市 · 平坝区");
+    ensure!(d.panel.tools.weather.city == saved.city);
+    click(&mut d, "studio", "citySave")?;
+    let automatic = Config::read(&d.data)?.studio;
+    ensure!(!automatic.manual_weather && automatic.city_point == saved.city_point);
+    d.studio_action("city")?;
+    draw(&mut d, "auto-reopen.png")?;
+    ensure!(d.panel.tools.weather.city == "安顺市 · 平坝区");
+    d.panel.tools.position.refresh();
+    d.panel.tools.position.test_fix = Some(None);
+    draw(&mut d, "denied.png")?;
+    ensure!(d.panel.tools.position.denied() && d.panel.tools.weather.city == saved.city);
+    ensure!(d.panel.studio.city.selection().unwrap().0 == saved.city);
+    click(&mut d, "studio", "cityAuto")?;
+    draw(&mut d, "manual.png")?;
+    ensure!(!d.panel.studio.city.automatic);
+    click(&mut d, "dismiss", "")?;
+    ensure!(d.cfg.studio == automatic);
+    d.studio_action("city")?;
+    draw(&mut d, "before-clear.png")?;
     click(&mut d, "studio", "cityClear")?;
     draw(&mut d, "clear.png")?;
     click(&mut d, "studio", "citySave")?;
     let cleared = Config::read(&d.data)?.studio;
-    ensure!(cleared.city.is_empty() && cleared.city_point.is_none());
+    ensure!(cleared.manual_weather && cleared.city.is_empty() && cleared.city_point.is_none());
     Ok(())
 }
 // Drag inward from the top-left. Pass screen coordinates just like the

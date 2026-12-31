@@ -209,6 +209,8 @@ pub struct Studio {
     /// Latitude and longitude in 0.0001 degrees. Older profiles only have a city name.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub city_point: Option<[i32; 2]>,
+    /// False in new and pre-switch profiles. Keep the manual city as a fallback.
+    pub manual_weather: bool,
     pub welcomed: bool,
 }
 

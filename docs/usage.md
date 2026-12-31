@@ -4,7 +4,7 @@
 
 ## 下载安装
 
-在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载，或在 [CNB](https://oss.xzncraft.cn/xzn/StarDesktop/CNB) 和 [GitHub 镜像](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror) 中打开最新的版本目录，例如 `v1.1.2`。每台电脑只需要下载一个包。
+在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载，或在 [CNB](https://oss.xzncraft.cn/xzn/StarDesktop/CNB) 和 [GitHub 镜像](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror) 中打开最新的版本目录，例如 `v1.1.3`。每台电脑只需要下载一个包。
 
 | 系统 | 安装版 | 便携版 |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ Windows 更新时会保持程序架构，32 位程序在 64 位系统上也会�
 - **Mac** 打开「设置 → 软件更新」。启动时检查新版本，更新时保留应用所在位置和旁边的壁纸目录。若应用位于只读磁盘或系统隔离路径，先将整个文件夹移到可写位置。
 - **自己决定安装时间** 可关闭「自动安装更新」，保留自动检查。发现新版后点「下载并安装」。Windows 也可先点「仅下载」，稍后点「立即安装」。关闭自动检查会同时关闭自动安装。
 
-> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.1.2。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。从 1.0.0 升级后如缺少默认壁纸，请在设置中补齐。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
+> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.1.3。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。从 1.0.0 升级后如缺少默认壁纸，请在设置中补齐。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
 
 | 下载线路 | 何时使用 |
 | --- | --- |
@@ -217,16 +217,22 @@ StarDesk 会保留系统和应用的深浅模式。如需让开始菜单和任�
 
 | 新组件 | 使用方法 |
 | --- | --- |
-| 天气 | 在「桌面方案 → 组件」选择城市，或点天气卡片上的「城市」。启用卡片后更新天气，无需系统定位权限。 |
+| 天气 | Windows 默认自动定位。点天气卡片上的「城市」可关闭定位或手动选择地点。手动选择无需位置权限。 |
 | 待办事项 | 添加、编辑、勾选或删除。最多 512 项，每项最多 100 个字符。 |
 | 倒计时 | 默认 10 分钟，支持开始、暂停和重置。在「组件」中可设置 1 至 1,440 分钟。 |
 | 番茄钟 | 默认专注 25 分钟、休息 5 分钟。时间到后可开始下一阶段。调整时长会重置计时器。 |
 | 媒体控制 | 通过系统媒体键操作上一首、播放或暂停、下一首。需要播放器支持，Mac 可能提示授予辅助功能权限。 |
 | GPU 监控 | 查看驱动提供的利用率。Windows 显示当前最忙的 GPU 引擎。没有可用计数器时会提示不可用。 |
 
-Windows 版可以从国家或地区逐级选到城市，部分城市还能选区县。也可以直接搜索「深圳南山」「shenzhen」或「London」，核对所属地区后点「保存」。搜索在本机完成，地点目录取自 [AreaCity](https://github.com/xiangyuecn/AreaCity-JsSpider-StatsGov) 和 [GeoNames](https://www.geonames.org/)。如果没有收录所在地点，可以选择附近城市。要停止查询，点「清除城市」再保存。
+### 天气城市与自动定位
 
-启用天气组件并设置城市后，程序向 [Open-Meteo](https://open-meteo.com/) 发送地点坐标查询天气。Windows 版将所选地点的名称和坐标保存在本机。旧版只保存了城市名的配置和 macOS 版仍会先发送城市名查询坐标。天气约每 30 分钟更新，失败时保留上次结果并在约 5 分钟后重试。温度取整，天气代码转换为中文描述。天气数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名，公共接口的非商业使用范围见[服务条款](https://open-meteo.com/en/terms)。
+Windows 版默认开启「自动定位」。启用并展开天气组件后，StarDesk 会向 Windows 请求位置权限，在本机按距离匹配附近的城市或区县。程序只用匹配地点的公开坐标查询天气，不保存或上传设备原始坐标。靠近行政区边界时可能匹配到相邻地区。定位失败时会尝试使用上次定位结果或已保存的手选城市。若系统拒绝授权，可在城市弹窗中点「位置设置」。
+
+点天气卡片上的「城市」或打开「桌面方案 → 组件 → 设置城市」，可切换「自动定位」，点「保存」生效。手选地点会关闭自动定位。可以从国家或地区逐级选到城市和区县，也可以直接搜索「深圳南山」「shenzhen」或「London」。搜索在本机完成，地点目录取自 [AreaCity](https://github.com/xiangyuecn/AreaCity-JsSpider-StatsGov) 和 [GeoNames](https://www.geonames.org/)。要停止查询，可关闭天气组件，或清除城市并关闭自动定位后保存。
+
+天气约每 30 分钟更新一次。Windows 优先向 [Open-Meteo](https://open-meteo.com/) 请求天气，失败时改用挪威气象研究所 [MET Norway Locationforecast](https://api.met.no/weatherapi/locationforecast/2.0/documentation) 的当前小时预报，卡片底部标明来源。备用预报在内存中缓存 3 小时。两个来源都失败时保留上次结果，约 5 分钟后重试。手选地点的名称和坐标保存在本机。旧配置缺少坐标时优先查本地目录，无法唯一匹配时才向 Open-Meteo 查询地名。macOS 仍使用手动输入和 Open-Meteo 地名查询。
+
+温度取整，天气代码转为中文描述。天气数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名。另见 [Open-Meteo 服务条款](https://open-meteo.com/en/terms) 和 [MET Norway 使用条款](https://api.met.no/doc/TermsOfService)。
 
 ### 调整布局
 

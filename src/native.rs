@@ -21,6 +21,20 @@ use windows::{
 const CLASS: PCWSTR = w!("NingMeng123.StarDesk");
 const APP: PCWSTR = w!("StarDesk");
 pub const WAKE: u32 = WM_APP + 7;
+pub fn location_settings() -> Result<()> {
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:privacy-location"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    ensure!(result.0 as isize > 32, "无法打开 Windows 位置设置");
+    Ok(())
+}
 const TRAY: u32 = WM_APP + 8;
 static TASKBAR_CREATED: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
 thread_local! {static EVENTS:RefCell<VecDeque<(HWND,Value)>>=const{ RefCell::new(VecDeque::new()) };}

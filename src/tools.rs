@@ -1,6 +1,7 @@
 //! Desktop helpers use a shared state for the gallery and desktop. Network
 //! and performance counter work never runs on the window message thread.
 mod graphics;
+mod position;
 mod weather;
 use crate::{config::Studio, Desk};
 use anyhow::{ensure, Result};
@@ -85,6 +86,7 @@ pub struct Tools {
     pub countdown: Timer,
     pub pomodoro: Timer,
     pub weather: weather::Weather,
+    pub position: position::Position,
     pub graphics: graphics::Graphics,
 }
 impl Tools {
@@ -148,13 +150,33 @@ impl Desk {
         };
         let hwnd = self.main.hwnd.0 as usize;
         let tools = &mut self.panel.tools;
-        if tools.weather.poll(
-            &self.cfg.studio.city,
-            self.cfg.studio.city_point,
-            enabled("weather"),
-            hwnd,
-        ) {
-            self.dirty |= preview;
+        let settings = &self.cfg.studio;
+        let active = enabled("weather");
+        let dialog = matches!(self.panel.modal, Some(("city", _)));
+        let picker = &mut self.panel.studio.city;
+        let locate = active && (!settings.manual_weather || (dialog && picker.automatic));
+        let changed = tools.position.poll(locate, self.main.hwnd);
+        if changed && dialog && picker.automatic && picker.query.is_empty() {
+            if let Some(found) = &tools.position.nearby {
+                picker.choose(found.index);
+            } else if tools.position.error.is_some() {
+                *picker =
+                    crate::studio::places::CityPicker::open(&settings.city, settings.city_point);
+                picker.automatic = true;
+            }
+            self.panel.group_scroll = 0.;
+        }
+        let (city, point) = match &tools.position.nearby {
+            Some(found) if !settings.manual_weather => (found.name.as_str(), Some(found.point)),
+            _ => (settings.city.as_str(), settings.city_point),
+        };
+        // Wait for the first fix before sending any fallback city to a provider.
+        let waiting = active
+            && !settings.manual_weather
+            && tools.position.nearby.is_none()
+            && tools.position.error.is_none();
+        if tools.weather.poll(city, point, active && !waiting, hwnd) || changed {
+            self.dirty |= preview || dialog;
             if let Some(screen) = self.widgets.get("weather") {
                 self.pointer_dirty.insert(screen.hwnd.0 as usize);
             }

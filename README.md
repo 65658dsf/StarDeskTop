@@ -38,7 +38,7 @@
   <img src="docs/desktop-profiles.png" width="960" alt="StarDesk 的桌面方案页，工作模式每天 08:30 启用，游戏模式跟随 Steam，夜间模式每天 22:00 启用" />
 </p>
 
-> **Windows 1.1.2** 可以在天气卡片上逐级选择国家、省市和区县，也能直接搜索「深圳南山」或输入拼音。结果会显示所属地区，方便区分同名地点。[查看更新说明](docs/releases/1.1.2.md)
+> **Windows 1.1.3** 的天气组件默认根据系统位置选择附近城市，主天气服务不可用时会切换到备用预报。想固定查看某个城市，点天气卡片上的「城市」手动选择即可。[查看更新说明](docs/releases/1.1.3.md)
 
 ## 🚀 快速开始
 
@@ -143,4 +143,4 @@ open target/preview/StarDesk.app
 
 ---
 
-图标分组只保存入口，不移动桌面原文件。配置和便签保存在本机。开启天气组件并设置城市后，程序使用 [Open-Meteo](https://open-meteo.com/) 和 [GeoNames](https://www.geonames.org/) 查询天气。自动检查更新和网络地区判断可在[软件更新](docs/usage.md#软件更新)中关闭。StarDesk 与 Wallpaper Engine 无官方关联。使用其他来源的壁纸时请确认使用权限。[图标许可](docs/Lucide-LICENSE.txt) · [依赖许可](docs/ThirdPartyNotices.txt)
+图标分组只保存入口，不移动桌面原文件。配置和便签保存在本机。Windows 天气组件默认使用系统位置在本机匹配城市，可在[天气城市](docs/usage.md#天气城市与自动定位)中关闭自动定位。天气由 [Open-Meteo](https://open-meteo.com/) 提供，Windows 备用预报来自 [MET Norway](https://api.met.no/)。自动检查更新和网络地区判断可在[软件更新](docs/usage.md#软件更新)中关闭。StarDesk 与 Wallpaper Engine 无官方关联。使用其他来源的壁纸时请确认使用权限。[图标许可](docs/Lucide-LICENSE.txt) · [依赖许可](docs/ThirdPartyNotices.txt)

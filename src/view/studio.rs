@@ -491,10 +491,15 @@ impl Painter<'_, '_> {
                     Row::new(
                         "sun",
                         "天气城市",
-                        if s.city.is_empty() {
-                            "仅启用并设置城市后联网查询"
+                        if !s.manual_weather {
+                            self.u.tools.position.nearby.as_ref().map_or_else(
+                                || "自动定位 · 使用 Windows 位置".to_owned(),
+                                |p| format!("自动定位 · {}", p.name),
+                            )
+                        } else if s.city.is_empty() {
+                            "仅启用并设置城市后联网查询".to_owned()
                         } else {
-                            &s.city
+                            s.city.clone()
                         },
                     )
                     .button("city", "设置城市", false),

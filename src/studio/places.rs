@@ -52,12 +52,57 @@ pub fn description(index: usize) -> String {
         .join("  /  ")
 }
 
-fn display_name(index: usize) -> String {
+pub fn display_name(index: usize) -> String {
     let place = &PLACES[index];
     match place.parent.map(|i| &PLACES[i]) {
         Some(city) if city.point.is_some() => format!("{} · {}", city.name, place.name),
         _ => place.name.into(),
     }
+}
+
+/// Older clients may keep the display name but drop city_point when saving.
+/// Never guess between homonyms, particularly cities abroad.
+pub fn resolve(city: &str, point: Option<[i32; 2]>) -> Option<usize> {
+    let city = city.trim();
+    if city.is_empty() {
+        return None;
+    }
+    let (parent, name) = city
+        .split_once('·')
+        .map_or((None, city), |(a, b)| (Some(a.trim()), b.trim()));
+    let mut matches = PLACES.iter().enumerate().filter(|(_, p)| {
+        p.point.is_some()
+            && point.is_none_or(|coords| p.point == Some(coords))
+            && (p.name.eq_ignore_ascii_case(name)
+                || (point.is_none() && parent.is_none() && p.name.strip_suffix('市') == Some(name)))
+            && parent.is_none_or(|city| p.parent.is_some_and(|i| PLACES[i].name == city))
+    });
+    let found = matches.next()?.0;
+    matches.next().is_none().then_some(found)
+}
+
+/// Find a nearby catalog point locally. Never return the device coordinates.
+pub fn nearest(lat: f64, lon: f64) -> Option<usize> {
+    if !(-90.0..=90.0).contains(&lat) || !(-180.0..=180.0).contains(&lon) {
+        return None;
+    }
+    let scale = lat.to_radians().cos();
+    let mut best = None;
+    let mut limit = (100.0_f64 / 111.2).powi(2);
+    for (i, place) in PLACES.iter().enumerate() {
+        let Some([y, x]) = place.point else { continue };
+        let dy = f64::from(y) / 10_000. - lat;
+        if dy.abs() > 1. {
+            continue;
+        }
+        let dx = (f64::from(x) / 10_000. - lon).abs();
+        let distance = dy * dy + (dx.min(360. - dx) * scale).powi(2);
+        if distance < limit {
+            best = Some(i);
+            limit = distance;
+        }
+    }
+    best
 }
 
 impl Place {
@@ -86,17 +131,13 @@ pub struct CityPicker {
     pub reveal: Option<usize>,
     pub query: String,
     pub clearing: bool,
+    pub automatic: bool,
 }
 
 impl CityPicker {
     pub fn open(city: &str, point: Option<[i32; 2]>) -> Self {
         let mut picker = Self::default();
-        if let Some(i) = point.and_then(|p| {
-            PLACES
-                .iter()
-                .enumerate()
-                .position(|(i, row)| row.point == Some(p) && display_name(i) == city)
-        }) {
+        if let Some(i) = resolve(city, point) {
             picker.choose(i);
         } else {
             picker.browse(0);
@@ -171,6 +212,14 @@ impl CityPicker {
             .filter(|&i| PLACES[i].point.is_some())
     }
 
+    pub fn can_save(&self, settings: &crate::config::Studio) -> bool {
+        self.query.is_empty()
+            && (self.automatic
+                || self.clearing
+                || self.selected().is_some()
+                || (!settings.manual_weather && self.path.is_empty()))
+    }
+
     pub fn selection(&self) -> Option<(String, Option<[i32; 2]>)> {
         if self.clearing {
             return Some((String::new(), None));
@@ -183,6 +232,19 @@ impl CityPicker {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn matches_pingba_with_or_without_saved_coordinates() {
+        let i = resolve("安顺市 · 平坝区", None).unwrap();
+        assert_eq!(PLACES[i].point, Some([264060, 1062558]));
+        assert_eq!(nearest(26.4059, 106.2561), Some(i));
+        assert_eq!(resolve("安顺市·平坝区", None), Some(i));
+        assert_eq!(nearest(f64::NAN, 106.), None);
+        assert_eq!(nearest(0., 0.), None);
+        assert_eq!(resolve("London", None), None);
+        let old = CityPicker::open("安顺市 · 平坝区", None);
+        assert_eq!(old.selected(), Some(i));
+    }
 
     fn choose(picker: &mut CityPicker, name: &str) {
         picker.choose(
@@ -210,7 +272,8 @@ mod tests {
 
     #[test]
     fn city_is_enough_and_switching_provinces_drops_district() {
-        let mut picker = CityPicker::open("old city", None);
+        let mut picker = CityPicker::open("unlisted-city-for-migration-test", None);
+        assert!(picker.path.is_empty());
         choose(&mut picker, "中国");
         choose(&mut picker, "广东省");
         assert!(picker.selection().is_none());

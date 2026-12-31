@@ -10,7 +10,7 @@ impl Painter<'_, '_> {
         let bottom = y + h;
         self.soft(
             [x + 121., y + 18., w - 180., 34.],
-            "启用天气后，仅向 Open-Meteo 发送所选地点的坐标",
+            "自动定位使用 Windows 位置，仅发送附近城市或区县的坐标",
         );
         let field = [left, y + 60., width, 40.];
         self.g.fill(field, 12., WHITE, 0.085);
@@ -145,11 +145,32 @@ impl Painter<'_, '_> {
             .fill([left, bottom - 89., width, 1.], 0., WHITE, 0.12);
         let picker = &self.u.studio.city;
         let searching = !picker.query.is_empty();
-        let current = &self.m.cfg.studio.city;
+        let settings = &self.m.cfg.studio;
+        let current = &settings.city;
+        let position = &self.u.tools.position;
         let summary = if picker.clearing {
             "保存后将清除城市并停止查询天气".to_owned()
         } else if searching {
-            "点击搜索结果选择地点".to_owned()
+            "选择搜索结果后将切换为手动选择".to_owned()
+        } else if picker.automatic {
+            if let Some(error) = position.error {
+                if let Some(last) = &position.nearby {
+                    format!("{error} · 上次定位  {}", last.name)
+                } else if current.is_empty() {
+                    error.into()
+                } else {
+                    format!("{error} · 暂用  {current}")
+                }
+            } else if let Some(found) = &position.nearby {
+                format!("自动定位    {}", description(found.index))
+            } else if !self.m.cfg.widgets.iter().any(|k| k == "weather")
+                || self.m.cfg.collapsed.contains("weather")
+                || self.m.hidden
+            {
+                "启用并展开天气组件后自动定位，也可以直接选择城市".into()
+            } else {
+                "正在获取 Windows 位置，手动选城市可关闭自动定位…".into()
+            }
         } else if let Some(i) = picker.selected() {
             format!("已选    {}", description(i))
         } else if picker.path.is_empty() && !current.is_empty() {
@@ -157,7 +178,10 @@ impl Painter<'_, '_> {
         } else {
             "选到城市即可保存，也可以继续选择区县".to_owned()
         };
-        let save = picker.clearing || (!searching && picker.selected().is_some());
+        let save = picker.can_save(settings);
+        let automatic = picker.automatic;
+        let retry = automatic && !searching && position.error.is_some();
+        let denied = position.denied();
         let clear = !current.is_empty() && !picker.clearing;
         self.g.text(
             [left + 2., bottom - 84., width, 27.],
@@ -168,6 +192,23 @@ impl Painter<'_, '_> {
             0.86,
         );
         let by = bottom - 52.;
+        let toggle_x = if clear { left + 113. } else { left };
+        self.toggle(toggle_x, by + 5.5, automatic, "studio", "cityAuto");
+        self.label([toggle_x + 53., by, 68., 35.], "自动定位", 13, 1);
+        self.hit([toggle_x + 47., by, 75., 35.], "studio", "cityAuto");
+        if retry {
+            self.pill(
+                [toggle_x + 127., by, 96., 35.],
+                "studio",
+                if denied { "cityPrivacy" } else { "cityRetry" },
+                if denied {
+                    "位置设置"
+                } else {
+                    "重新定位"
+                },
+                false,
+            );
+        }
         if clear {
             self.pill(
                 [left, by, 94., 35.],
