@@ -130,10 +130,6 @@ impl Desk {
                 }
                 details = Some(arg.to_owned());
             }
-            "city" => {
-                ensure!(text.chars().count() <= 80, "城市名称过长");
-                settings.city = text.into();
-            }
             "task" => {
                 ensure!(
                     !text.is_empty() && text.chars().count() <= 100,
@@ -187,7 +183,6 @@ impl Desk {
         match cmd.as_str() {
             "save" | "at" | "process" | "rename" => self.scheduler.rules_changed(),
             "minutes" | "sunrise" | "sunset" => self.scheduler.reset(),
-            "city" => self.panel.tools.weather.reset(),
             "focus" | "rest" | "countdown" => self.panel.tools.reset_timer(&cmd, &self.cfg.studio),
             _ => {}
         }
@@ -489,12 +484,45 @@ impl Desk {
                 self.panel.studio.style_key = keys[i].0.into();
             }
             "style" => return self.style_action(arg),
-            "city" => self.ask(
-                cmd,
-                "天气城市",
-                "仅启用天气时将城市名称发送给 Open-Meteo 查询。留空停止查询。",
-                self.cfg.studio.city.clone(),
-            ),
+            "city" => {
+                let settings = &self.cfg.studio;
+                self.panel.studio.city =
+                    places::CityPicker::open(&settings.city, settings.city_point);
+                self.panel.group_scroll = 0.;
+                self.panel.modal = Some(("city", String::new()));
+            }
+            "cityLevel" | "cityPick" | "cityReset" | "cityClear" | "citySave" => {
+                ensure!(
+                    matches!(self.panel.modal, Some(("city", _))),
+                    "请先打开城市选择"
+                );
+                let picker = &mut self.panel.studio.city;
+                match cmd {
+                    "cityLevel" => picker.browse(index()?),
+                    "cityPick" => {
+                        let i = index()?;
+                        ensure!(picker.items.contains(&i), "请重新选择地点");
+                        picker.choose(i);
+                    }
+                    "cityReset" => picker.browse(picker.level),
+                    "cityClear" => {
+                        *picker = places::CityPicker::open("", None);
+                        picker.clearing = true;
+                    }
+                    _ => {
+                        let (city, point) = picker.selection().context("请选择城市或区县")?;
+                        let mut next = self.cfg.clone();
+                        next.studio.city = city;
+                        next.studio.city_point = point;
+                        next.validate()?;
+                        next.save(&self.data)?;
+                        self.cfg = next;
+                        self.panel.tools.weather.reset();
+                        self.panel.modal = None;
+                    }
+                }
+                self.panel.group_scroll = 0.;
+            }
             "task" => {
                 let v = if arg.is_empty() {
                     String::new()

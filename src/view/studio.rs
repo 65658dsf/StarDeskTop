@@ -1,5 +1,6 @@
 //! Side panel for desktop presets, playback, monitors and tools.
 use super::*;
+mod city;
 use crate::{
     config::{Battery, DisplayMode, Rotation},
     shortcuts,
@@ -790,6 +791,7 @@ impl Painter<'_, '_> {
     pub(super) fn studio_dialog(&mut self, l: &Layout, key: &str, id: &str) -> bool {
         let (title, w, h): (String, f32, f32) = match key {
             "input" => (self.u.studio.input.label.clone(), 516., 223.),
+            "city" => ("天气城市".to_owned(), 608., 494.),
             "details" => ("壁纸详情".to_owned(), 562., 321.),
             "report" => ("导入和下载记录".to_owned(), 596., 437.),
             "chooseWall" => (
@@ -819,6 +821,7 @@ impl Painter<'_, '_> {
         self.label([x + 26., y + 17., w - 87., 34.], &title, 18, 1);
         self.button([x + w - 53., y + 17., 32., 32.], "dismiss", "", "x");
         match key {
+            "city" => self.city_picker(r),
             "input" => {
                 let r = [x + 24., y + 98., w - 48., 43.];
                 self.g.fill(r, 10., WHITE, 0.11);

@@ -206,6 +206,9 @@ pub struct Studio {
     pub focus: Option<u16>,
     pub rest: Option<u16>,
     pub city: String,
+    /// Latitude and longitude in 0.0001 degrees. Older profiles only have a city name.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub city_point: Option<[i32; 2]>,
     pub welcomed: bool,
 }
 
@@ -433,6 +436,14 @@ impl Config {
             self.studio.tasks.len() <= 512 && self.studio.city.chars().count() <= 80,
             "组件配置过长"
         );
+        if let Some([lat, lon]) = self.studio.city_point {
+            ensure!(
+                !self.studio.city.is_empty()
+                    && (-900_000..=900_000).contains(&lat)
+                    && (-1_800_000..=1_800_000).contains(&lon),
+                "天气城市坐标无效"
+            );
+        }
         let valid_power = |p: Power| {
             [p.fps, p.preview_fps]
                 .into_iter()

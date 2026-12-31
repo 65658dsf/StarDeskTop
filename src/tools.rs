@@ -148,10 +148,12 @@ impl Desk {
         };
         let hwnd = self.main.hwnd.0 as usize;
         let tools = &mut self.panel.tools;
-        if tools
-            .weather
-            .poll(&self.cfg.studio.city, enabled("weather"), hwnd)
-        {
+        if tools.weather.poll(
+            &self.cfg.studio.city,
+            self.cfg.studio.city_point,
+            enabled("weather"),
+            hwnd,
+        ) {
             self.dirty |= preview;
             if let Some(screen) = self.widgets.get("weather") {
                 self.pointer_dirty.insert(screen.hwnd.0 as usize);

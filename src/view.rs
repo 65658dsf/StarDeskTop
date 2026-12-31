@@ -365,7 +365,7 @@ impl Ui {
                 self.board.viewport.step(delta.signum() as i32);
                 self.board.motion(self.mouse);
             }
-            Some("pickGroups" | "assign" | "editCard" | "chooseWall" | "report") => {
+            Some("pickGroups" | "assign" | "editCard" | "chooseWall" | "report" | "city") => {
                 self.scroll_to(true, self.group_scroll + delta * 104., true)
             }
             None if self.page == 1

@@ -104,6 +104,69 @@ fn show_in_background(h: HWND) -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "weather picker with an isolated profile and a hidden manager window"]
+fn city_picker_roundtrip() -> Result<()> {
+    let _runtime = Runtime::new()?;
+    let mut d = Desk::new()?;
+    let _parent = HiddenParent::new(d.main.hwnd);
+    d.panel.jump(view::STUDIO);
+    d.panel.studio.tab = 5;
+    println!("Weather picker screenshots at {}", d.data.display());
+    let draw = |d: &mut Desk, name: &str| {
+        d.main.wake();
+        snapshot(d, name)
+    };
+    let pick = |d: &mut Desk, name: &str| -> Result<()> {
+        let index = d
+            .panel
+            .studio
+            .city
+            .items
+            .iter()
+            .find(|&&i| studio::places::PLACES[i].name == name)
+            .context("missing place")?;
+        click(d, "studio", &format!("cityPick|{index}"))
+    };
+    d.studio_action("city")?;
+    draw(&mut d, "country.png")?;
+    pick(&mut d, "中国")?;
+    draw(&mut d, "province.png")?;
+    pick(&mut d, "北京市")?;
+    draw(&mut d, "district.png")?;
+    pick(&mut d, "朝阳区")?;
+    draw(&mut d, "selected.png")?;
+    click(&mut d, "studio", "citySave")?;
+    let saved = Config::read(&d.data)?.studio;
+    ensure!(saved.city == "北京市 · 朝阳区" && saved.city_point.is_some());
+    d.studio_action("city")?;
+    draw(&mut d, "reopen.png")?;
+    click(&mut d, "citySearch", "")?;
+    unsafe {
+        SetWindowTextW(d.editor.as_ref().unwrap().hwnd, w!("南山"))?;
+    }
+    d.edited()?;
+    draw(&mut d, "search.png")?;
+    unsafe {
+        SetWindowTextW(d.editor.as_ref().unwrap().hwnd, w!("深圳南山"))?;
+    }
+    d.edited()?;
+    draw(&mut d, "compound.png")?;
+    pick(&mut d, "南山区")?;
+    ensure!(d.panel.studio.city.selection().unwrap().0 == "深圳市 · 南山区");
+    draw(&mut d, "search-selected.png")?;
+    click(&mut d, "dismiss", "")?;
+    ensure!(d.cfg.studio == saved);
+    d.studio_action("city")?;
+    draw(&mut d, "cancel.png")?;
+    click(&mut d, "studio", "cityClear")?;
+    draw(&mut d, "clear.png")?;
+    click(&mut d, "studio", "citySave")?;
+    let cleared = Config::read(&d.data)?.studio;
+    ensure!(cleared.city.is_empty() && cleared.city_point.is_none());
+    Ok(())
+}
 // Drag inward from the top-left. Pass screen coordinates just like the
 // captured Win32 pointer events, without moving the user's mouse.
 fn resize_inward(d: &mut Desk, key: &str, dx: i32, dy: i32) -> Result<RECT> {

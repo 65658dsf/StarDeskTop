@@ -1,6 +1,7 @@
 //! Desktop controls shared by the sidebar, tray menu and global shortcuts.
 mod actions;
 mod automation;
+pub mod places;
 use crate::{
     apps,
     config::{self, Config, DisplayMode, Order, Rotation},
@@ -14,6 +15,7 @@ pub struct Pane {
     pub tab: usize,
     pub editing: bool,
     pub input: Input,
+    pub city: places::CityPicker,
     pub style_key: String,
     pub picker: String,
     pub key_status: Option<String>,

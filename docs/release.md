@@ -26,11 +26,11 @@ git push origin "v$version"
 
 更新包按下载源和版本号分目录。每个正式版目录应包含三份 ZIP、两个安装 EXE、三份 PKG、`SHA256SUMS.txt` 和 `latest.json`。请保持文件名和内容与 GitHub Release 一致。
 
-| 来源 | 1.1.1 目录示例 |
+| 来源 | 1.1.2 目录示例 |
 | --- | --- |
-| 中国大陆首选 | [CNB/v1.1.1](https://oss.xzncraft.cn/xzn/StarDesktop/CNB/v1.1.1) |
-| 中国大陆备用 | [GitHub-Mirror/v1.1.1](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror/v1.1.1) |
-| 其他地区 | [GitHub Release v1.1.1](https://github.com/65658dsf/StarDeskTop/releases/tag/v1.1.1) |
+| 中国大陆首选 | [CNB/v1.1.2](https://oss.xzncraft.cn/xzn/StarDesktop/CNB/v1.1.2) |
+| 中国大陆备用 | [GitHub-Mirror/v1.1.2](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror/v1.1.2) |
+| 其他地区 | [GitHub Release v1.1.2](https://github.com/65658dsf/StarDeskTop/releases/tag/v1.1.2) |
 
 大陆客户端从 OpenList 的 `CNB` 和 `GitHub-Mirror` 目录中取最新正式版，忽略预发布目录。清单版本必须与目录一致。直连客户端从 GitHub 的 `releases/latest/download/latest.json` 获取版本，再从对应标签下载。
 

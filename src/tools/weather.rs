@@ -101,6 +101,7 @@ fn fetch(city: &str, cached: Option<Location>) -> Forecast {
 #[derive(Default)]
 pub struct Weather {
     city: String,
+    point: Option<[i32; 2]>,
     pub reading: Option<Reading>,
     pub error: Option<String>,
     next: Option<Instant>,
@@ -116,10 +117,22 @@ impl Weather {
         // additional request if the user clicks the button repeatedly.
         self.next = None;
     }
-    pub fn poll(&mut self, city: &str, enabled: bool, hwnd: usize) -> bool {
-        if self.city != city {
+    pub fn poll(
+        &mut self,
+        city: &str,
+        point: Option<[i32; 2]>,
+        enabled: bool,
+        hwnd: usize,
+    ) -> bool {
+        if self.city != city || self.point != point {
             self.reset();
             self.city = city.into();
+            self.point = point;
+            self.location = point.map(|[lat, lon]| Location {
+                name: city.into(),
+                latitude: f64::from(lat) / 10_000.,
+                longitude: f64::from(lon) / 10_000.,
+            });
         }
         if !enabled || city.is_empty() || cfg!(test) {
             return false;
@@ -195,8 +208,18 @@ mod tests {
         };
         state.refresh();
         assert!(state.next.is_none() && state.location.is_some() && state.reading.is_some());
-        assert!(!state.poll("上海", false, 0));
+        assert!(!state.poll("上海", None, false, 0));
         assert!(state.location.is_none() && state.reading.is_none() && state.rx.is_none());
+    }
+    #[test]
+    fn coordinates_disambiguate_identical_names() {
+        let mut state = Weather::default();
+        state.poll("London", Some([515085, -1257]), false, 0);
+        assert_eq!(state.location.as_ref().unwrap().longitude, -0.1257);
+        state.error = Some("old".into());
+        state.poll("London", Some([429834, -812330]), false, 0);
+        assert!(state.error.is_none());
+        assert_eq!(state.location.as_ref().unwrap().longitude, -81.233);
     }
     #[test]
     fn query_and_missing_values() {

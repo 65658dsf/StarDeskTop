@@ -4,7 +4,7 @@
 
 ## 下载安装
 
-在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载，或在 [CNB](https://oss.xzncraft.cn/xzn/StarDesktop/CNB) 和 [GitHub 镜像](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror) 中打开最新的版本目录，例如 `v1.1.1`。每台电脑只需要下载一个包。
+在 [GitHub 正式版](https://github.com/65658dsf/StarDeskTop/releases/latest)下载，或在 [CNB](https://oss.xzncraft.cn/xzn/StarDesktop/CNB) 和 [GitHub 镜像](https://oss.xzncraft.cn/xzn/StarDesktop/GitHub-Mirror) 中打开最新的版本目录，例如 `v1.1.2`。每台电脑只需要下载一个包。
 
 | 系统 | 安装版 | 便携版 |
 | --- | --- | --- |
@@ -125,7 +125,7 @@ Windows 更新时会保持程序架构，32 位程序在 64 位系统上也会�
 - **Mac** 打开「设置 → 软件更新」。启动时检查新版本，更新时保留应用所在位置和旁边的壁纸目录。若应用位于只读磁盘或系统隔离路径，先将整个文件夹移到可写位置。
 - **自己决定安装时间** 可关闭「自动安装更新」，保留自动检查。发现新版后点「下载并安装」。Windows 也可先点「仅下载」，稍后点「立即安装」。关闭自动检查会同时关闭自动安装。
 
-> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.1.1。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。从 1.0.0 升级后如缺少默认壁纸，请在设置中补齐。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
+> 1.0.0 和 1.0.1 需要手动升级一次，可直接升到 1.1.2。Windows 安装版退出后运行安装包。便携版从托盘退出，替换 `StarDesk.exe` 和 `StarDeskEngine.exe`，保留原有 `Wallpapers`。从 1.0.0 升级后如缺少默认壁纸，请在设置中补齐。Mac 可退出后从通用 ZIP 替换原来的 `StarDesk.app`。
 
 | 下载线路 | 何时使用 |
 | --- | --- |
@@ -217,14 +217,16 @@ StarDesk 会保留系统和应用的深浅模式。如需让开始菜单和任�
 
 | 新组件 | 使用方法 |
 | --- | --- |
-| 天气 | 在「桌面方案 → 组件」填写城市，再启用天气卡片。无需系统定位权限。 |
+| 天气 | 在「桌面方案 → 组件」选择城市，或点天气卡片上的「城市」。启用卡片后更新天气，无需系统定位权限。 |
 | 待办事项 | 添加、编辑、勾选或删除。最多 512 项，每项最多 100 个字符。 |
 | 倒计时 | 默认 10 分钟，支持开始、暂停和重置。在「组件」中可设置 1 至 1,440 分钟。 |
 | 番茄钟 | 默认专注 25 分钟、休息 5 分钟。时间到后可开始下一阶段。调整时长会重置计时器。 |
 | 媒体控制 | 通过系统媒体键操作上一首、播放或暂停、下一首。需要播放器支持，Mac 可能提示授予辅助功能权限。 |
 | GPU 监控 | 查看驱动提供的利用率。Windows 显示当前最忙的 GPU 引擎。没有可用计数器时会提示不可用。 |
 
-天气组件有城市且启用时，通过 [Open-Meteo](https://open-meteo.com/) 查询城市和天气。城市名用于查找经纬度，坐标用于请求当地天气。查询成功后会在内存中复用坐标，切换城市时清除。正常约每 30 分钟更新，失败时保留上次结果并在约 5 分钟后重试。地名数据来自 [GeoNames](https://www.geonames.org/)。温度取整，天气代码转换为中文描述。数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名，公共接口的非商业使用范围见[服务条款](https://open-meteo.com/en/terms)。
+Windows 版可以从国家或地区逐级选到城市，部分城市还能选区县。也可以直接搜索「深圳南山」「shenzhen」或「London」，核对所属地区后点「保存」。搜索在本机完成，地点目录取自 [AreaCity](https://github.com/xiangyuecn/AreaCity-JsSpider-StatsGov) 和 [GeoNames](https://www.geonames.org/)。如果没有收录所在地点，可以选择附近城市。要停止查询，点「清除城市」再保存。
+
+启用天气组件并设置城市后，程序向 [Open-Meteo](https://open-meteo.com/) 发送地点坐标查询天气。Windows 版将所选地点的名称和坐标保存在本机。旧版只保存了城市名的配置和 macOS 版仍会先发送城市名查询坐标。天气约每 30 分钟更新，失败时保留上次结果并在约 5 分钟后重试。温度取整，天气代码转换为中文描述。天气数据按 [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/) 署名，公共接口的非商业使用范围见[服务条款](https://open-meteo.com/en/terms)。
 
 ### 调整布局
 

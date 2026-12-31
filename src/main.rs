@@ -1298,6 +1298,10 @@ impl Desk {
         let mut r = hit.area;
         let text = match hit.name {
             "input" => &self.panel.studio.input.text,
+            "citySearch" => {
+                r = [r[0] + 38., r[1] + 8., r[2] - 81., 24.];
+                &self.panel.studio.city.query
+            }
             "note" => self.cfg.note.as_str(),
             "group" => &self.panel.new_group,
             _ => {
@@ -1333,6 +1337,12 @@ impl Desk {
                 }
                 "group" => self.panel.new_group = value,
                 "input" => self.panel.studio.input.text = value,
+                "citySearch" => {
+                    if self.panel.studio.city.query != value {
+                        self.panel.studio.city.search(value);
+                        self.panel.group_scroll = 0.;
+                    }
+                }
                 _ => {
                     self.panel.query = value;
                     self.panel.reset_scroll();
@@ -1529,7 +1539,7 @@ impl Desk {
                     shell_menu::reveal(&w.file)?;
                 }
             }
-            "input" => self.edit(h, &hit)?,
+            "input" | "citySearch" => self.edit(h, &hit)?,
             "nav" => self.change_page(id.parse()?)?,
             "update" => {
                 use config::UpdateSource;
@@ -2947,7 +2957,9 @@ impl Desk {
             }
             if self.editor.is_some() {
                 self.end_edit()?;
-                if matches!(self.panel.modal, Some(("input", _))) {
+                if matches!(self.panel.modal, Some(("city", _))) {
+                    self.studio_action("cityReset")?;
+                } else if matches!(self.panel.modal, Some(("input", _))) {
                     self.dismiss_dialog();
                 }
             } else if self.panel.modal.is_some() {
@@ -2990,7 +3002,7 @@ impl Desk {
                 .panel
                 .hits
                 .get(&(h.0 as usize))
-                .and_then(|v| v.iter().find(|x| x.name == "search"))
+                .and_then(|v| v.iter().find(|x| matches!(x.name, "search" | "citySearch")))
                 .cloned()
             {
                 self.action(h, hit)?;
