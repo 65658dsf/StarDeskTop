@@ -119,9 +119,42 @@ pub struct Tile {
     pub h: usize,
 }
 
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quality {
+    Smooth,
+    Standard,
+    #[default]
+    High,
+    Ultra,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Utilities {
+    pub clipboard: bool,
+    pub snip: bool,
+    /// Zero keeps history until manually cleared or the storage limit is reached.
+    pub retention_minutes: u32,
+    pub gif: bool,
+    pub quality: Quality,
+}
+impl Default for Utilities {
+    fn default() -> Self {
+        Self {
+            clipboard: false,
+            snip: false,
+            retention_minutes: 7 * 1440,
+            gif: false,
+            quality: Quality::High,
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
+    pub utilities: Utilities,
     pub studio: Studio,
     pub imports: Vec<PathBuf>,
     /// Also remember the last library outside Wallpapers, in case it is deleted.
@@ -165,6 +198,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            utilities: Utilities::default(),
             studio: Studio::default(),
             imports: vec![],
             initialized_defaults: None,
@@ -337,7 +371,7 @@ fn read_limited(path: &Path) -> Result<Vec<u8>> {
     anyhow::ensure!(data.len() <= MAX_SETTINGS, "配置文件大于 32 MiB");
     Ok(data)
 }
-fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     atomic_with_flags(
         path,
         bytes,

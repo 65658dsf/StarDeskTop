@@ -153,6 +153,15 @@ impl Desk {
                         .text = text.into();
                 }
             }
+            "retention" => {
+                let n: u32 = text.parse().context("请输入分钟数，0 表示不按时间清理")?;
+                ensure!(n <= 525600, "请填写 0 至 525600 分钟");
+                let mut options = next.utilities;
+                options.retention_minutes = n;
+                self.utility_options(options)?;
+                self.panel.modal = None;
+                return Ok(());
+            }
             "countdown" | "focus" | "rest" | "minutes" => {
                 let n: u16 = text.parse().context("请输入分钟数")?;
                 ensure!((1..=1440).contains(&n), "请填写 1 至 1440 分钟");
@@ -278,6 +287,33 @@ impl Desk {
         self.dirty = true;
         match cmd {
             "tab" => return self.open_tab(index()?),
+            "retention" => self.ask(
+                "retention",
+                "剪贴板保留时间",
+                "按分钟填写，1440 为一天，0 表示不按时间清理。收藏始终保留。",
+                self.cfg.utilities.retention_minutes.to_string(),
+            ),
+            "utility" => {
+                let mut options = self.cfg.utilities;
+                match arg {
+                    "watch" => options.clipboard = !options.clipboard,
+                    "snip" => options.snip = !options.snip,
+                    "history" => return self.open_clipboard(false),
+                    "capture" => return self.open_capture(false),
+                    "gif" | "mp4" => options.gif = arg == "gif",
+                    "folder" => return self.open_recordings(),
+                    _ => bail!("未知工具"),
+                }
+                return self.utility_options(options);
+            }
+            "quality" => {
+                let mut options = self.cfg.utilities;
+                options.quality = crate::utility::record::LEVELS
+                    .get(index()?)
+                    .context("未知录屏画质")?
+                    .0;
+                return self.utility_options(options);
+            }
             "save" => self.ask(
                 "save",
                 "保存当前桌面",

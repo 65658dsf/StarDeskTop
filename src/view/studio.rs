@@ -455,6 +455,13 @@ impl Painter<'_, '_> {
                     )
                     .toggle("keys", s.hotkeys),
                 );
+                rows.push(
+                    Row::new("copy", "剪贴板与截图", "工具快捷键由各自的接管开关控制").button(
+                        "tab|7",
+                        "管理工具",
+                        false,
+                    ),
+                );
                 for (i, (cmd, title, _)) in shortcuts::ACTIONS.iter().enumerate() {
                     let icon = match *cmd {
                         "prev" => "arrow-left",
@@ -462,6 +469,9 @@ impl Painter<'_, '_> {
                         "random" => "sparkles",
                         "pause" => "pause",
                         "hide" => "eye-off",
+                        "clipboard" => "copy",
+                        "snip" => "scan",
+                        "record" => "video",
                         _ => "panels-top-left",
                     };
                     rows.push(
@@ -473,7 +483,7 @@ impl Painter<'_, '_> {
                     Row::new(
                         "rotate-ccw",
                         "恢复所有快捷键",
-                        "恢复为 Ctrl + Alt 和字母的组合",
+                        "恢复桌面、剪贴板、截图和录屏的默认按键",
                     )
                     .button("keyReset", "全部重置", false),
                 );
@@ -535,6 +545,83 @@ impl Painter<'_, '_> {
                     "monitor-play",
                     "GPU 监控",
                     "显示最忙 GPU 引擎的利用率，需驱动支持",
+                ));
+            }
+            7 => {
+                let u = cfg.utilities;
+                let ttl = match u.retention_minutes {
+                    0 => "不限时间".to_string(),
+                    n if n % 1440 == 0 => format!("{} 天", n / 1440),
+                    n if n % 60 == 0 => format!("{} 小时", n / 60),
+                    n => format!("{n} 分钟"),
+                };
+                rows.push(
+                    Row::new(
+                        "copy",
+                        "剪贴板历史",
+                        "导入并暂停 Windows 历史，固定项自动收藏",
+                    )
+                    .button("utility|history", "查看历史", false)
+                    .toggle("utility|watch", u.clipboard),
+                );
+                rows.push(
+                    Row::new(
+                        "clock-3",
+                        "自动清理",
+                        "清理超过保留时间的记录，收藏永久置顶",
+                    )
+                    .button("retention", ttl, false),
+                );
+                rows.push(
+                    Row::new(
+                        "scan",
+                        "截图与录屏",
+                        "接管截图、录屏和 PrtSc，仍可手动打开系统截图工具",
+                    )
+                    .button("utility|capture", "立即截图", false)
+                    .toggle("utility|snip", u.snip),
+                );
+                for (i, icon) in [
+                    (shortcuts::CLIPBOARD, "copy"),
+                    (shortcuts::SNIP, "scan"),
+                    (shortcuts::VIDEO, "video"),
+                ] {
+                    rows.push(
+                        Row::new(
+                            icon,
+                            format!("{}快捷键", shortcuts::ACTIONS[i].1),
+                            shortcuts::binding(s, i).replace('+', " + "),
+                        )
+                        .button(format!("key|{i}"), "更改按键", false),
+                    );
+                }
+                rows.push(
+                    Row::new("file-video", "录屏格式", "录制屏幕和鼠标，不录制声音")
+                        .button("utility|mp4", "MP4", !u.gif)
+                        .button("utility|gif", "GIF", u.gif),
+                );
+                let profile = crate::utility::record::Profile::new((3840, 2160), u.quality, u.gif);
+                let mut row = Row::new(
+                    "monitor-play",
+                    "录屏画质",
+                    format!("最高 {}", profile.label()),
+                );
+                for (i, (level, label)) in crate::utility::record::LEVELS.iter().enumerate() {
+                    row = row.button(format!("quality|{i}"), *label, u.quality == *level);
+                }
+                rows.push(row);
+                rows.push(
+                    Row::new(
+                        "folder-open",
+                        "录屏目录",
+                        "停止录制后自动保存到「视频」中的 StarDesk 文件夹",
+                    )
+                    .button("utility|folder", "打开文件夹", false),
+                );
+                rows.push(Row::new(
+                    "lock",
+                    "历史与隐私",
+                    "本机加密保存。未收藏记录最多 100 条，共 128 MiB。历史不随配置备份。",
                 ));
             }
             _ => {

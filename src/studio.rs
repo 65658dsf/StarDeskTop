@@ -31,7 +31,16 @@ pub struct Input {
     pub focus: bool,
 }
 
-pub const TABS: [&str; 7] = ["方案", "播放", "屏幕", "外观", "快捷键", "组件", "备份"];
+pub const TABS: [&str; 8] = [
+    "方案",
+    "播放",
+    "屏幕",
+    "外观",
+    "快捷键",
+    "组件",
+    "备份",
+    "工具",
+];
 pub fn time_text(minute: u16) -> String {
     format!("{:02}:{:02}", minute / 60, minute % 60)
 }
@@ -120,14 +129,34 @@ impl Desk {
         self.panel.studio.key_status = status;
     }
     pub(crate) fn save_keys(&mut self, next: Config) -> Result<()> {
-        if let Err(error) =
-            shortcuts::register(self.main.hwnd, &next.studio).and_then(|_| next.save(&self.data))
-        {
-            self.configure_keys();
+        let h = self.main.hwnd;
+        let changed =
+            |i| shortcuts::binding(&self.cfg.studio, i) != shortcuts::binding(&next.studio, i);
+        let desktop = self.cfg.studio.hotkeys != next.studio.hotkeys
+            || (0..shortcuts::CLIPBOARD).any(changed);
+        let tools = (shortcuts::CLIPBOARD..shortcuts::ACTIONS.len()).any(changed);
+        let apply = || -> Result<()> {
+            if desktop {
+                shortcuts::register(h, &next.studio)?;
+            }
+            if tools {
+                shortcuts::register_tools(h, &next.studio, next.utilities)?;
+            }
+            next.save(&self.data)
+        };
+        if let Err(error) = apply() {
+            if desktop {
+                self.configure_keys();
+            }
+            if tools {
+                shortcuts::register_tools(h, &self.cfg.studio, self.cfg.utilities)?;
+            }
             return Err(error);
         }
         self.cfg = next;
-        self.panel.studio.key_status = None;
+        if desktop {
+            self.panel.studio.key_status = None;
+        }
         Ok(())
     }
     pub fn tray(&mut self) -> Result<bool> {
@@ -155,6 +184,22 @@ impl Desk {
                 if !self.panel.studio.editing {
                     self.edit_layout()?;
                 }
+                return Ok(true);
+            }
+            10 | 11 => {
+                let result = if id == 10 {
+                    self.open_capture(false)
+                } else {
+                    self.open_clipboard(false)
+                };
+                if let Err(e) = result {
+                    self.utility_notice(&format!("{e:#}"), true);
+                }
+                return Ok(true);
+            }
+            12 => {
+                self.open_tab(7)?;
+                native::show(h);
                 return Ok(true);
             }
             i if i >= 100 => {
@@ -314,6 +359,15 @@ impl Desk {
         Ok(())
     }
     pub(crate) fn restore_backup(&mut self, mut cfg: Config) -> Result<()> {
+        // A backup must not silently start collecting another user's clipboard,
+        // intercept Windows keys, or shorten retention of existing local history.
+        cfg.utilities = self.cfg.utilities;
+        for (name, _, _) in &shortcuts::ACTIONS[shortcuts::CLIPBOARD..] {
+            cfg.studio.bindings.remove(*name);
+            if let Some(binding) = self.cfg.studio.bindings.get(*name) {
+                cfg.studio.bindings.insert((*name).into(), binding.clone());
+            }
+        }
         cfg.validate()?;
         shortcuts::validate(&cfg.studio)?;
         ensure!(

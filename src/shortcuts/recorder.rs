@@ -101,10 +101,14 @@ impl Recorder {
         }
     }
 
+    pub fn system_chord(&mut self, studio: &Studio, index: usize) {
+        self.set(studio, ACTIONS[index].2.to_owned());
+    }
+
     fn set(&mut self, studio: &Studio, value: String) {
         self.complete = true;
         self.value = value;
-        self.issue = match parse(&self.value) {
+        self.issue = match checked_chord(self.index, &self.value) {
             Err(e) => Some(e.to_string()),
             Ok(chord) => ACTIONS
                 .iter()

@@ -298,8 +298,8 @@ impl Screen {
         self.retry_at = Some(Instant::now() + Duration::from_millis(100));
         Ok(false)
     }
-    #[cfg(test)]
     pub fn texture(&self) -> Result<ID3D11Texture2D> {
+        ensure!(self.target.is_some(), "窗口正在重新绘制，请稍后再试");
         Ok(unsafe { self.swap.GetBuffer(0)? })
     }
 }
@@ -858,6 +858,57 @@ impl Gpu {
         }
         self.unclip();
     }
+    /// Uncached: a frozen desktop or clipboard preview belongs only to its popup.
+    pub fn capture_bitmap(&self, w: u32, h: u32, bytes: &[u8]) -> Result<Snapshot> {
+        ensure!(u64::from(w) * u64::from(h) <= bytes.len() as u64 / 4 && w <= u32::MAX / 4);
+        unsafe {
+            Ok(Snapshot(self.dc.CreateBitmap(
+                D2D_SIZE_U {
+                    width: w,
+                    height: h,
+                },
+                Some(bytes.as_ptr().cast()),
+                w * 4,
+                &D2D1_BITMAP_PROPERTIES1 {
+                    pixelFormat: D2D1_PIXEL_FORMAT {
+                        format: FORMAT,
+                        alphaMode: D2D1_ALPHA_MODE_IGNORE,
+                    },
+                    dpiX: 96.,
+                    dpiY: 96.,
+                    ..Default::default()
+                },
+            )?))
+        }
+    }
+    pub fn draw_capture(&self, frame: &Snapshot, area: Rect) {
+        self.draw_capture_region(frame, area, None);
+    }
+    pub fn draw_capture_region(&self, frame: &Snapshot, area: Rect, source: Option<Rect>) {
+        let source = source.map(rect);
+        unsafe {
+            self.dc.DrawBitmap(
+                &frame.0,
+                Some(&rect(area)),
+                1.,
+                D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR,
+                source.as_ref().map(std::ptr::from_ref),
+                None,
+            );
+        }
+    }
+    pub fn stroke(&self, a: [f32; 2], b: [f32; 2], width: f32, rgb: u32, alpha: f32) {
+        unsafe {
+            self.brush.SetColor(&color(rgb, alpha));
+            self.dc.DrawLine(
+                Vector2 { X: a[0], Y: a[1] },
+                Vector2 { X: b[0], Y: b[1] },
+                &self.brush,
+                width,
+                None,
+            );
+        }
+    }
     pub fn end(&self) -> Result<()> {
         unsafe {
             let res = self.dc.EndDraw(None, None);
@@ -890,6 +941,10 @@ impl Gpu {
             self.dc
                 .DrawRoundedRectangle(&rounded(r, round), &self.brush, 1., None);
         }
+    }
+    /// Clipboard strings and annotations must not live in the persistent layout cache.
+    pub fn private_text(&mut self, r: Rect, text: &str, size: u16, flags: u8, rgb: u32) {
+        self.text(r, text, size, flags | 16, rgb, 1.);
     }
     pub fn text(&mut self, r: Rect, text: &str, size: u16, flags: u8, rgb: u32, a: f32) {
         if text.is_empty() || r[2] < 1. || r[3] < 1. {
@@ -969,6 +1024,9 @@ impl Gpu {
                 &self.brush,
                 D2D1_DRAW_TEXT_OPTIONS_CLIP,
             );
+            if flags & 16 != 0 {
+                self.labels.remove(&key);
+            }
         }
     }
     pub fn icon(&mut self, name: &str, x: f32, y: f32, size: f32, rgb: u32) {
@@ -1127,11 +1185,42 @@ impl Gpu {
     }
 
     pub fn copy_for_readback(&self, tex: &ID3D11Texture2D, level: u32) -> Result<Readback> {
+        self.read_region(tex, level, None)
+    }
+    pub fn read_region(
+        &self,
+        tex: &ID3D11Texture2D,
+        level: u32,
+        area: Option<RECT>,
+    ) -> Result<Readback> {
         unsafe {
             let mut desc = D3D11_TEXTURE2D_DESC::default();
             tex.GetDesc(&mut desc);
-            let w = (desc.Width >> level).max(1);
-            let h = (desc.Height >> level).max(1);
+            let mut w = (desc.Width >> level).max(1);
+            let mut h = (desc.Height >> level).max(1);
+            let source = if let Some(r) = area {
+                ensure!(
+                    r.left >= 0
+                        && r.top >= 0
+                        && r.right > r.left
+                        && r.bottom > r.top
+                        && r.right as u32 <= w
+                        && r.bottom as u32 <= h,
+                    "选区超出屏幕"
+                );
+                w = (r.right - r.left) as u32;
+                h = (r.bottom - r.top) as u32;
+                Some(D3D11_BOX {
+                    left: r.left as u32,
+                    top: r.top as u32,
+                    right: r.right as u32,
+                    bottom: r.bottom as u32,
+                    front: 0,
+                    back: 1,
+                })
+            } else {
+                None
+            };
             let mut temp = None;
             self.device.CreateTexture2D(
                 &D3D11_TEXTURE2D_DESC {
@@ -1152,8 +1241,16 @@ impl Gpu {
                 Some(&mut temp),
             )?;
             let temp = temp.unwrap();
-            self.ctx
-                .CopySubresourceRegion(&temp, 0, 0, 0, 0, tex, level, None);
+            self.ctx.CopySubresourceRegion(
+                &temp,
+                0,
+                0,
+                0,
+                0,
+                tex,
+                level,
+                source.as_ref().map(std::ptr::from_ref),
+            );
             Ok(Readback {
                 texture: temp,
                 w,

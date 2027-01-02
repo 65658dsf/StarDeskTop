@@ -2429,6 +2429,13 @@ impl Painter<'_, '_> {
                 m.autostart.status.active.is_some(),
             ),
             (
+                "copy",
+                "剪贴板与截图",
+                "更改工具快捷键、自动清理时间和录屏画质",
+                "utilities",
+                false,
+            ),
+            (
                 "monitor-play",
                 "Wallpaper Engine 扩展",
                 if !cfg.extension {
@@ -2544,6 +2551,7 @@ impl Painter<'_, '_> {
                 - 16.
                 - match key {
                     "autostart" => 266.,
+                    "utilities" => 120.,
                     "desktopIcons" | "menuStyle" | "exitBehavior" => 250.,
                     "opacity" => 160.,
                     "system_accent" => 108.,
@@ -2553,6 +2561,13 @@ impl Painter<'_, '_> {
             self.label([x + 68., y + 10., text_width, 24.], title, 14, 1);
             self.soft([x + 68., y + 35., text_width, 24.], desc);
             match key {
+                "utilities" => self.pill(
+                    [x + w - 115., y + 18., 90., 34.],
+                    "studio",
+                    "tab|7",
+                    "管理工具",
+                    false,
+                ),
                 "autostart" => {
                     use config::StartupLevel;
                     if m.autostart.failed && !m.autostart.busy() {

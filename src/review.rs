@@ -69,6 +69,7 @@ impl Desk {
                     return Ok(());
                 };
                 let mut next = self.cfg.clone();
+                let index = r.index;
                 let (key, _, default) = shortcuts::ACTIONS[r.index];
                 if r.value == default {
                     next.studio.bindings.remove(key);
@@ -83,7 +84,11 @@ impl Desk {
                     return Ok(());
                 }
                 self.toast(
-                    if self.cfg.studio.hotkeys {
+                    if index >= shortcuts::CLIPBOARD
+                        && !shortcuts::tool_enabled(self.cfg.utilities, index)
+                    {
+                        "快捷键已保存，在「工具」中开启对应接管后生效"
+                    } else if index >= shortcuts::CLIPBOARD || self.cfg.studio.hotkeys {
                         "快捷键已保存"
                     } else {
                         "快捷键已保存，开启「全局快捷键」后生效"
@@ -147,7 +152,11 @@ impl Desk {
     }
 
     pub fn review_hotkey(&mut self, id: i32) {
-        if !self.cfg.studio.hotkeys || self.panel.studio.key_status.is_some() {
+        if let Some(i) = shortcuts::tool_index(id) {
+            if !shortcuts::tool_enabled(self.cfg.utilities, i) {
+                return;
+            }
+        } else if !self.cfg.studio.hotkeys || self.panel.studio.key_status.is_some() {
             return;
         }
         if let Some(rec) = self.panel.recording.as_mut() {
@@ -165,6 +174,10 @@ impl Desk {
         }
         // A hotkey for this window may precede Escape in the same message
         // batch. Consume it here, before the pending decision can be dismissed.
+        if msg.message == native::UTILITY_KEY {
+            self.system_shortcut(msg.wParam.0)?;
+            return Ok(true);
+        }
         if msg.message == WM_HOTKEY {
             self.review_hotkey(msg.wParam.0 as i32);
             return Ok(true);

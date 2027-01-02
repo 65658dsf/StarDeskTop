@@ -21,6 +21,7 @@ use windows::{
 const CLASS: PCWSTR = w!("NingMeng123.StarDesk");
 const APP: PCWSTR = w!("StarDesk");
 pub const WAKE: u32 = WM_APP + 7;
+pub const UTILITY_KEY: u32 = WM_APP + 9;
 pub fn location_settings() -> Result<()> {
     let result = unsafe {
         ShellExecuteW(
@@ -77,6 +78,13 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
     let x = l.0 as i16 as f32 / scale;
     let y = (l.0 >> 16) as i16 as f32 / scale;
     match msg {
+        WM_SETCURSOR if popup => {
+            let cursor = HCURSOR(GetWindowLongPtrW(h, GWLP_USERDATA) as _);
+            if !cursor.is_invalid() {
+                SetCursor(Some(cursor));
+                return LRESULT(1);
+            }
+        }
         WM_SETCURSOR if !main && GetWindowLongPtrW(h, GWLP_USERDATA) == 1 => {
             let mut point = POINT::default();
             let mut r = RECT::default();
@@ -279,6 +287,8 @@ unsafe extern "system" fn procedure(h: HWND, msg: u32, w: WPARAM, l: LPARAM) -> 
         TRAY if l.0 == WM_LBUTTONUP as isize => show(h),
         TRAY if l.0 == WM_RBUTTONUP as isize => event(h, json!({"cmd":"trayMenu"})),
         WM_HOTKEY if main => event(h, json!({"cmd":"hotkey","id":w.0 as i32})),
+        WM_CLIPBOARDUPDATE if main => event(h, json!({"cmd":"clipboardUpdate"})),
+        UTILITY_KEY if main => event(h, json!({"cmd":"utilityKey","id":w.0})),
         _ => {}
     }
     DefWindowProcW(h, msg, w, l)
@@ -549,6 +559,10 @@ pub fn tray_menu(h: HWND, cfg: &Config, paused: bool, hidden: bool) -> Result<u3
                     w!("隐藏桌面组件")
                 },
             )?;
+            AppendMenuW(m, MF_SEPARATOR, 0, None)?;
+            AppendMenuW(m, MF_STRING, 10, w!("截图与录屏…"))?;
+            AppendMenuW(m, MF_STRING, 11, w!("剪贴板历史…"))?;
+            AppendMenuW(m, MF_STRING, 12, w!("剪贴板与截图设置…"))?;
             AppendMenuW(m, MF_SEPARATOR, 0, None)?;
             AppendMenuW(m, MF_STRING, 4, w!("上一张壁纸"))?;
             AppendMenuW(m, MF_STRING, 5, w!("下一张壁纸"))?;
@@ -1051,6 +1065,37 @@ pub fn layer(kind: &str, cfg: &Config, bounds: Option<RECT>) -> Result<HWND> {
 }
 
 /// An interactive group editor or a click-through icon carried by the pointer.
+pub fn utility_popup(title: &str, r: RECT, rounded: bool) -> Result<HWND> {
+    unsafe {
+        let h = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW,
+            CLASS,
+            &HSTRING::from(title),
+            WS_POPUP | WS_CLIPCHILDREN,
+            r.left,
+            r.top,
+            r.right - r.left,
+            r.bottom - r.top,
+            None,
+            None,
+            Some(module()),
+            None,
+        )?;
+        let corners = if rounded {
+            DWMWCP_ROUND
+        } else {
+            DWMWCP_DONOTROUND
+        };
+        let _ = DwmSetWindowAttribute(
+            h,
+            DWMWA_WINDOW_CORNER_PREFERENCE,
+            (&corners as *const DWM_WINDOW_CORNER_PREFERENCE).cast(),
+            4,
+        );
+        Ok(h)
+    }
+}
+
 pub fn group_popup(origin: POINT, size: (i32, i32), preview: bool) -> Result<HWND> {
     let (width, height) = (px(size.0), px(size.1));
     let (x, y) = clamp(origin.x, origin.y, width, height);

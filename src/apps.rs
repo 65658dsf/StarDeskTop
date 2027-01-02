@@ -132,7 +132,7 @@ pub struct Entry {
     pub added: bool,
 }
 
-fn known_dir(id: &GUID) -> Option<PathBuf> {
+pub(crate) fn known_dir(id: &GUID) -> Option<PathBuf> {
     let raw = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DEFAULT, None) }.ok()?;
     Some(PathBuf::from(unsafe { crate::native::owned_path(raw) }))
 }

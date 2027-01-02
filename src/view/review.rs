@@ -48,7 +48,7 @@ impl Painter<'_, '_> {
                 title: "重置所有快捷键？",
                 icon: "rotate-ccw",
                 action: "全部重置",
-                subject: "全局快捷键".into(),
+                subject: "桌面与工具快捷键".into(),
                 detail: format!(
                     "{} 项自定义按键  ·  共 {} 项操作",
                     cfg.studio.bindings.len(),
@@ -56,7 +56,7 @@ impl Painter<'_, '_> {
                 ),
                 cover: None,
                 fallback: "keyboard",
-                consequence: "所有按键将恢复为默认组合，全局快捷键的开关保持不变。",
+                consequence: "所有按键将恢复为默认组合，各项开关保持不变。",
                 destructive: true,
             },
             "restoreBackup" => Decision {
@@ -338,7 +338,11 @@ impl Painter<'_, '_> {
             }
         }
         let hint = rec.issue.as_deref().unwrap_or(if rec.ready() {
-            if self.m.cfg.studio.hotkeys {
+            if rec.index >= shortcuts::CLIPBOARD
+                && !shortcuts::tool_enabled(self.m.cfg.utilities, rec.index)
+            {
+                "保存后，在「工具」中开启对应的接管开关即可使用。"
+            } else if rec.index >= shortcuts::CLIPBOARD || self.m.cfg.studio.hotkeys {
                 "可重新按键替换，点击「保存」后生效。"
             } else {
                 "可重新按键替换。保存后请开启「全局快捷键」。"

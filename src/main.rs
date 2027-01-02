@@ -41,6 +41,7 @@ mod shortcuts;
 mod studio;
 mod tools;
 mod update;
+mod utility;
 mod video;
 mod view;
 mod wallpaper;
@@ -153,6 +154,7 @@ struct Desk {
     preview: Option<Background>,
     fallback: Background,
     panel: Ui,
+    utilities: utility::Controller,
     editor: Option<native::Editor>,
     note_due: Option<Instant>,
     group_editor: Option<group_edit::GroupEditor>,
@@ -187,6 +189,7 @@ struct Desk {
 }
 impl Drop for Desk {
     fn drop(&mut self) {
+        self.utilities.shutdown(&self.data);
         self.workers.stop();
         if let Some(player) = self.player.as_mut() {
             player.request_stop();
@@ -287,6 +290,7 @@ impl Desk {
             },
             widgets: BTreeMap::new(),
             panel: Ui::new(),
+            utilities: utility::Controller::default(),
             editor: None,
             note_due: None,
             group_editor: None,
@@ -349,6 +353,13 @@ impl Desk {
             d.toast(&e.to_string(), true);
         }
         d.configure_keys();
+        if let Err(e) = d.configure_utilities(d.cfg.utilities) {
+            d.cfg.utilities.clipboard = false;
+            d.cfg.utilities.snip = false;
+            d.utilities.shutdown(&d.data);
+            let _ = shortcuts::register_tools(hwnd, &d.cfg.studio, d.cfg.utilities);
+            d.utility_notice(&format!("剪贴板与截图初始化失败 · {e:#}"), true);
+        }
         if first_run && !d.cfg.studio.welcomed {
             d.panel.modal = Some(("welcome", String::new()));
             d.cfg.studio.welcomed = true;
@@ -1987,6 +1998,17 @@ impl Desk {
             v["x"].as_f64().unwrap_or_default() as f32,
             v["y"].as_f64().unwrap_or_default() as f32,
         ];
+        match self.utility_event(h, name, point, &v) {
+            Ok(true) => return Ok(true),
+            Err(e) => {
+                self.utility_notice(&format!("{e:#}"), true);
+                return Ok(true);
+            }
+            Ok(false) => {}
+        }
+        if h != main && !unsafe { IsWindow(Some(h)).as_bool() } {
+            return Ok(true);
+        }
         if self
             .group_editor
             .as_ref()
@@ -2873,6 +2895,14 @@ impl Desk {
         true
     }
     fn key(&mut self, msg: &MSG) -> Result<bool> {
+        match self.utility_key(msg) {
+            Ok(Some(handled)) => return Ok(handled),
+            Err(e) => {
+                self.utility_notice(&format!("{e:#}"), true);
+                return Ok(true);
+            }
+            Ok(None) => {}
+        }
         if self.review_key(msg)? {
             return Ok(true);
         }
@@ -3038,6 +3068,9 @@ impl Desk {
                 Err(err) => self.toast(&format!("{err:#}"), true),
             }
         }
+        if let Err(e) = self.poll_utilities() {
+            self.utility_notice(&format!("{e:#}"), true);
+        }
         match self.finish_keep() {
             Ok(true) => return Ok(false),
             Ok(false) => {}
@@ -3053,6 +3086,7 @@ impl Desk {
         self.render()?;
         // Finish edits, imports and drag operations before a normal shutdown.
         if self.updates.ready_to_exit()
+            && !self.utilities.busy()
             && !self
                 .player
                 .as_ref()
@@ -3094,7 +3128,7 @@ impl Desk {
     }
     fn wait_for_frame(&mut self) {
         let now = Instant::now();
-        let mut delay = 500;
+        let mut delay = self.utilities.delay();
         if let Some(due) = self.note_due {
             delay = delay.min(due.saturating_duration_since(now).as_millis().clamp(1, 500) as u32);
         }

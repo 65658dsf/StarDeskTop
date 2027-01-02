@@ -32,13 +32,15 @@
 | 📊 性能监控 | 查看 CPU、内存、磁盘、网速和 GPU 使用率。Windows 还可用自定义卡片自由排版。 |
 | 🗂️ 图标分组 | 把常用应用、文件夹和文档放在一起，拖动卡片对齐，改错布局可以撤销。 |
 | ⌨️ [全局快捷键](docs/usage.md#全局快捷键) | 不打开主窗口就能切换壁纸和方案、暂停播放或隐藏组件。 |
+| 📋 [剪贴板历史](docs/usage.md#剪贴板历史) | Windows 上按 `Win + V` 找回复制过的文字和图片，收藏常用内容，定时清理其他记录。 |
+| 📸 [截图与录屏](docs/usage.md#截图和标注) | Windows 上单击选窗口，拖动框选区域。可以标注截图、放大取色，也能录制 MP4 或 GIF。 |
 | 📦 [配置备份](docs/usage.md#配置备份与恢复) | 把方案、布局、分组、收藏、便签和待办导出为 JSON。恢复前程序会另存当前配置。 |
 
 <p align="center">
   <img src="docs/desktop-profiles.png" width="960" alt="StarDesk 的桌面方案页，工作模式每天 08:30 启用，游戏模式跟随 Steam，夜间模式每天 22:00 启用" />
 </p>
 
-> **Windows 1.1.3** 的天气组件默认根据系统位置选择附近城市，主天气服务不可用时会切换到备用预报。想固定查看某个城市，点天气卡片上的「城市」手动选择即可。[查看更新说明](docs/releases/1.1.3.md)
+> **Windows 1.2.0** 新增剪贴板历史、截图和录屏。新功能默认关闭，在「桌面方案 → 工具」按需开启。按 `Win + Shift + S` 截图，按 `Win + Shift + R` 录屏。三组快捷键都能更改。[查看更新说明](docs/releases/1.2.0.md)
 
 ## 🚀 快速开始
 
@@ -66,7 +68,7 @@
 
 ## 📚 更多文档
 
-[使用指南](docs/usage.md) · [桌面方案](docs/usage.md#桌面方案) · [播放与屏幕](docs/usage.md#轮播节能与多显示器) · [软件更新](docs/usage.md#软件更新) · [常见问题](docs/usage.md#常见问题) · [更新记录](https://github.com/65658dsf/StarDeskTop/releases) · [内置壁纸](docs/wallpapers.md)
+[使用指南](docs/usage.md) · [桌面方案](docs/usage.md#桌面方案) · [播放与屏幕](docs/usage.md#轮播节能与多显示器) · [剪贴板与截图](docs/usage.md#windows-剪贴板与截图) · [软件更新](docs/usage.md#软件更新) · [常见问题](docs/usage.md#常见问题) · [更新记录](https://github.com/65658dsf/StarDeskTop/releases) · [内置壁纸](docs/wallpapers.md)
 
 [壁纸库](docs/ningning-library.png) · [组件截图](docs/widgets.png) · [自定义卡片](docs/custom-card.png) · [桌面分组](docs/desktop-groups.png) · [设置](docs/settings.png) · [Wallpaper Engine 控制命令](https://help.wallpaperengine.io/en/functionality/cli.html)
 
@@ -142,5 +144,7 @@ open target/preview/StarDesk.app
 </a>
 
 ---
+
+Windows 剪贴板历史仅在启用后收集，用当前账户加密保存在本机，不随配置备份导出。
 
 图标分组只保存入口，不移动桌面原文件。配置和便签保存在本机。Windows 天气组件默认使用系统位置在本机匹配城市，可在[天气城市](docs/usage.md#天气城市与自动定位)中关闭自动定位。天气由 [Open-Meteo](https://open-meteo.com/) 提供，Windows 备用预报来自 [MET Norway](https://api.met.no/)。自动检查更新和网络地区判断可在[软件更新](docs/usage.md#软件更新)中关闭。StarDesk 与 Wallpaper Engine 无官方关联。使用其他来源的壁纸时请确认使用权限。[图标许可](docs/Lucide-LICENSE.txt) · [依赖许可](docs/ThirdPartyNotices.txt)
