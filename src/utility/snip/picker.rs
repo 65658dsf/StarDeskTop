@@ -140,8 +140,9 @@ mod tests {
             .find_map(|y| {
                 (target.left..target.right).step_by(16).find_map(|x| {
                     let p = [x as f32 / k, y as f32 / k];
-                    (!inside(bar, p) && snip.candidate(p).map(|r| pixels(r, k)) == Some(target))
-                        .then_some(p)
+                    (!inside(bar, snip.ui_coords(p))
+                        && snip.candidate(p).map(|r| pixels(r, k)) == Some(target))
+                    .then_some(p)
                 })
             })
             .context("StarDesk manager not found or fully covered")?;

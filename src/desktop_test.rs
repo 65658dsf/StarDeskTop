@@ -2340,8 +2340,15 @@ fn update_ui_roundtrip() -> Result<()> {
     println!("isolated update profile {}", d.data.display());
     show_in_background(d.main.hwnd)?;
     pump(&mut d, 350)?;
+    d.updates.release = Some(serde_json::from_value(serde_json::json!({
+        "version": "65535.0.0", "filename": "test.zip", "size": 100, "sha256": ""
+    }))?);
+    d.updates.state = update::State::Available;
+    snapshot(&mut d, "update-badge.png")?;
     click(&mut d, "nav", "5")?;
     pump(&mut d, 550)?;
+    ensure!(d.panel.page == view::SETTINGS);
+    d.updates = update::Controller::default();
     snapshot(&mut d, "settings.png")?;
     let h = d.main.hwnd.0 as usize;
     ensure!(d.panel.hits[&h].iter().any(|hit| hit.name == "menuStyle"));

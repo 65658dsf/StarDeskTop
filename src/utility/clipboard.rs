@@ -30,6 +30,19 @@ fn draggable(pt: Point, state: usize) -> bool {
         && !(state == CLEARABLE && inside(CLEAR, pt))
 }
 
+fn panel_bounds(pt: POINT, work: RECT, scale: f32) -> RECT {
+    let width = ((380. * scale).round() as i32).min(work.right - work.left);
+    let height = ((548. * scale).round() as i32).min(work.bottom - work.top);
+    let left = pt.x.clamp(work.left, work.right - width);
+    let top = pt.y.clamp(work.top, work.bottom - height);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
+    }
+}
+
 #[cfg(test)]
 #[test]
 fn drag_handle_respects_visible_controls() {
@@ -41,6 +54,84 @@ fn drag_handle_respects_visible_controls() {
         assert_eq!(draggable([95., TOP], state), state == EMPTY);
         assert_eq!(draggable([310., 140.], state), state == EMPTY);
     }
+}
+
+#[cfg(test)]
+#[test]
+fn panel_stays_in_the_pointer_work_area() {
+    let left = RECT {
+        left: -2560,
+        top: -160,
+        right: 0,
+        bottom: 1400,
+    };
+    assert_eq!(
+        panel_bounds(POINT { x: -1, y: 1439 }, left, 1.5),
+        RECT {
+            left: -570,
+            top: 578,
+            right: 0,
+            bottom: 1400
+        }
+    );
+    let upper = RECT {
+        left: 80,
+        top: -720,
+        right: 1366,
+        bottom: -54,
+    };
+    assert_eq!(
+        panel_bounds(POINT { x: 20, y: -220 }, upper, 1.25),
+        RECT {
+            left: 80,
+            top: -720,
+            right: 555,
+            bottom: -54
+        }
+    );
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "Moves a hidden clipboard panel across connected displays without moving the cursor"]
+fn clipboard_monitors_roundtrip() -> Result<()> {
+    let _runtime = crate::Runtime::new()?;
+    native::register()?;
+    let mut gpu = Gpu::new()?;
+    let displays = crate::display::displays();
+    let mut panel = Panel::show(&gpu, POINT::default(), true, &[])?;
+    let h = panel.window.screen.hwnd;
+    let target = panel.target;
+    for display in displays.iter().chain(displays.first()) {
+        let b = display.bounds;
+        let pt = POINT {
+            x: b.right - 1,
+            y: b.bottom - 1,
+        };
+        let (work, scale) = monitor(pt);
+        panel.follow(pt)?;
+        let r = native::bounds(h)?;
+        assert_eq!(
+            r,
+            panel_bounds(
+                POINT {
+                    x: r.left,
+                    y: r.top
+                },
+                work,
+                scale
+            )
+        );
+        assert_eq!(panel.target, target);
+        panel.render(&mut gpu, &[], true, false)?;
+        assert_eq!(panel.window.screen.dpi, scale * 96.);
+        panel.follow(POINT {
+            x: b.left,
+            y: b.top,
+        })?;
+        assert_eq!(native::bounds(h)?, r);
+    }
+    Ok(())
 }
 
 // Let Windows run its native move loop before the popup takes mouse capture.
@@ -78,32 +169,14 @@ pub struct Panel {
     confirm: bool,
 }
 impl Panel {
-    fn show(g: &Gpu, paste: bool, items: &[Entry]) -> Result<Self> {
-        let mut pt = POINT::default();
-        unsafe {
-            GetCursorPos(&mut pt)?;
-        }
+    fn show(g: &Gpu, pt: POINT, paste: bool, items: &[Entry]) -> Result<Self> {
         let target = if paste {
             unsafe { GetForegroundWindow() }
         } else {
             HWND::default()
         };
         let (work, dpi) = monitor(pt);
-        let width = (380. * dpi) as i32;
-        let height = ((548. * dpi) as i32).min(work.bottom - work.top);
-        let x = pt.x.clamp(work.left, (work.right - width).max(work.left));
-        let y = pt.y.clamp(work.top, work.bottom - height);
-        let window = Window::new(
-            g,
-            "StarDesk 剪贴板",
-            RECT {
-                left: x,
-                top: y,
-                right: x + width,
-                bottom: y + height,
-            },
-            true,
-        )?;
+        let window = Window::new(g, "StarDesk 剪贴板", panel_bounds(pt, work, dpi), true)?;
         let panel = Self {
             window,
             target,
@@ -113,9 +186,49 @@ impl Panel {
         };
         panel.sync_drag_area(items)?;
         if !cfg!(test) {
-            native::show(panel.window.screen.hwnd);
+            let h = panel.window.screen.hwnd;
+            native::show(h);
+            // The pointer can cross monitors without sending this popup mouse messages.
+            // The timer belongs to the popup and is destroyed with it.
+            unsafe {
+                if GetSystemMetrics(SM_CMONITORS) > 1 {
+                    SetTimer(Some(h), 1, 50, None);
+                }
+            }
         }
         Ok(panel)
+    }
+    fn follow(&mut self, pt: POINT) -> Result<()> {
+        let h = self.window.screen.hwnd;
+        unsafe {
+            if MonitorFromWindow(h, MONITOR_DEFAULTTONEAREST)
+                == MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST)
+            {
+                return Ok(());
+            }
+            let (work, dpi) = monitor(pt);
+            let r = panel_bounds(pt, work, dpi);
+            // WM_DPICHANGED scales the old size during a move. Passing the new
+            // dimensions at the same time would apply the DPI change twice.
+            let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+            SetWindowPos(h, None, r.left, r.top, 0, 0, flags | SWP_NOSIZE)?;
+            if native::bounds(h)? != r {
+                SetWindowPos(
+                    h,
+                    None,
+                    r.left,
+                    r.top,
+                    r.right - r.left,
+                    r.bottom - r.top,
+                    flags,
+                )?;
+            }
+        }
+        self.confirm = false;
+        self.window.mouse = [-1., -1.];
+        self.window.screen.wake();
+        self.window.dirty = true;
+        Ok(())
     }
     fn sync_drag_area(&self, items: &[Entry]) -> Result<()> {
         let state = if items.is_empty() {
@@ -283,7 +396,12 @@ impl Panel {
             };
             g.text([0., s.height - 40., s.width, 30.], footer, 12, 2, SUB, 1.);
             Ok(())
-        })
+        })?;
+        // Screen::frame picks up the new client size during painting.
+        if self.rows() != rows {
+            self.reconcile(items.len());
+        }
+        Ok(())
     }
 }
 
@@ -410,7 +528,7 @@ impl Clipboard {
     pub fn toggle(&mut self, g: &Gpu, paste: bool) -> Result<()> {
         self.paste = None;
         if self.panel.take().is_none() {
-            self.panel = Some(Panel::show(g, paste, &self.items)?);
+            self.panel = Some(Panel::show(g, cursor_position()?, paste, &self.items)?);
         }
         Ok(())
     }
@@ -483,6 +601,11 @@ impl Clipboard {
         panel.window.track(name, pt);
         match name {
             "dismissEditor" | "close" | "display" => self.panel = None,
+            "tick" => {
+                if let Ok(pos) = cursor_position() {
+                    panel.follow(pos)?;
+                }
+            }
             "wheel" => {
                 let limit = self.items.len().saturating_sub(panel.rows());
                 panel.offset = if amount > 0 {

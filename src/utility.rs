@@ -28,6 +28,12 @@ fn inside([x, y, w, h]: Rect, [px, py]: Point) -> bool {
     x <= px && px < x + w && y <= py && py < y + h
 }
 
+fn cursor_position() -> Result<POINT> {
+    let mut pt = POINT::default();
+    unsafe { GetPhysicalCursorPos(&mut pt)? };
+    Ok(pt)
+}
+
 fn monitor(p: POINT) -> (RECT, f32) {
     unsafe {
         let handle = MonitorFromPoint(p, MONITOR_DEFAULTTONEAREST);

@@ -10,16 +10,16 @@ fn overlaps([x, y, w, h]: Rect, [a, b, c, d]: Rect) -> bool {
 
 // A window snapped to the right half of the screen starts directly under
 // the mode switcher. Try both corners before moving the label down.
-fn size_label([x, y, w, h]: Rect, [sw, sh]: Point, avoid: &[Rect]) -> Rect {
+fn size_label([x, y, w, h]: Rect, [sx, sy, sw, sh]: Rect, avoid: &[Rect]) -> Rect {
     let label = |a: f32, b: f32| {
         [
-            a.clamp(0., (sw - 116.).max(0.)),
-            b.clamp(0., (sh - 25.).max(0.)),
+            a.clamp(sx, (sx + sw - 116.).max(sx)),
+            b.clamp(sy, (sy + sh - 25.).max(sy)),
             116.,
             25.,
         ]
     };
-    let (left, top) = if y >= 34. {
+    let (left, top) = if y >= sy + 34. {
         (x, y - 33.)
     } else {
         (x + 10., y + 10.)
@@ -36,13 +36,21 @@ fn size_label([x, y, w, h]: Rect, [sw, sh]: Point, avoid: &[Rect]) -> Rect {
     .unwrap_or(preferred)
 }
 
-pub(super) fn outline(g: &mut Gpu, s: &Screen, r: Rect, scale: f32, handles: bool, avoid: &[Rect]) {
+pub(super) fn outline(
+    g: &mut Gpu,
+    [sw, sh]: Point,
+    work: Rect,
+    r: Rect,
+    scale: f32,
+    handles: bool,
+    avoid: &[Rect],
+) {
     let [x, y, w, h] = r;
     for mask in [
-        [0., 0., s.width, y],
-        [0., y + h, s.width, (s.height - y - h).max(0.)],
+        [0., 0., sw, y],
+        [0., y + h, sw, (sh - y - h).max(0.)],
         [0., y, x, h],
-        [x + w, y, (s.width - x - w).max(0.), h],
+        [x + w, y, (sw - x - w).max(0.), h],
     ] {
         g.fill(mask, 0., SHADE, 0.58);
     }
@@ -61,7 +69,7 @@ pub(super) fn outline(g: &mut Gpu, s: &Screen, r: Rect, scale: f32, handles: boo
     }
     let b = pixels(r, scale);
     let label = format!("{} × {}", b.right - b.left, b.bottom - b.top);
-    let chip = size_label(r, [s.width, s.height], avoid);
+    let chip = size_label(r, work, avoid);
     g.fill(chip, 8., BASE, 0.97);
     g.border(chip, 8., LILAC, 0.5);
     g.private_text(chip, &label, 12, 3, WHITE);
@@ -117,7 +125,7 @@ impl Snip {
     }
     pub(super) fn lens(&self, p: Point, avoid: Rect) -> Option<Lens> {
         Some(Lens {
-            bounds: place(p, self.work, avoid),
+            bounds: place(self.ui_coords(p), self.work, avoid),
             pixel: picker::point(p, self.scale()),
             position: self.screen_point(p),
             color: self.sample(p)?,
@@ -201,8 +209,10 @@ mod tests {
             assert!(!inside(lens, point));
             assert!(lens[0] >= work[0] && lens[0] + WIDTH <= work[0] + work[2]);
             assert!(lens[1] >= work[1] && lens[1] + HEIGHT <= work[1] + work[3]);
-            let label = size_label([1920., 10., 640., 710.], [2560., 720.], &[bar, lens]);
+            let label = size_label([1920., 10., 640., 710.], work, &[bar, lens]);
             assert!(!overlaps(label, bar) && !overlaps(label, lens));
         }
+        let label = size_label([200., 0., 1670., 540.], work, &[bar]);
+        assert!(label[0] >= work[0] && label[1] >= work[1]);
     }
 }

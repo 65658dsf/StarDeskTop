@@ -122,7 +122,7 @@ impl Snip {
             None
         };
         let h = y + 42. + if profile.is_some() { 23. } else { 0. };
-        let (cx, cy) = if let Some([x, y, sw, sh]) = self.selection {
+        let (cx, cy) = if let Some([x, y, sw, sh]) = self.selection.map(|r| self.ui_coords(r)) {
             let cy = if y + sh + h + 20. <= top + height {
                 y + sh + 11.
             } else if y - h - 40. >= top {
@@ -130,7 +130,7 @@ impl Snip {
             } else {
                 top + height - h - 16.
             };
-            (x + sw / 2., cy)
+            ((x.max(left) + (x + sw).min(left + width)) / 2., cy)
         } else {
             (left + width / 2., top + 24.)
         };

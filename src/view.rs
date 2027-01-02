@@ -704,7 +704,7 @@ impl<'a> Layout<'a> {
         }
     }
     fn nav_y(&self, index: usize) -> f32 {
-        if index == 5 {
+        if index == SETTINGS {
             return self.h - self.m - 59.;
         }
         let index = if index == STUDIO {
@@ -1149,10 +1149,12 @@ impl Painter<'_, '_> {
                 &self.m.cfg.favorites.len().to_string(),
             );
         }
-        let bottom = l.nav_y(5);
-        if self.m.updates.available() {
-            self.g
-                .fill([x + width - 23., bottom + 19., 8., 8.], 4., 0x86ffdc, 1.);
+        let bottom = l.nav_y(SETTINGS);
+        let has_update = self.m.updates.available();
+        if has_update {
+            let badge = [x + width - 64., bottom + 12., 52., 22.];
+            self.g.fill(badge, 11., 0x86ffdc, 1.);
+            self.g.text(badge, "有更新", 12, 3, DARK, 1.);
         }
         self.g
             .fill([x + 13., bottom - 12., width - 26., 1.], 0., fg, 0.17);
@@ -1235,12 +1237,12 @@ impl Painter<'_, '_> {
                 l.add,
                 "update",
                 "show",
-                if self.m.updates.available() {
+                if has_update {
                     "发现新版本"
                 } else {
                     "软件更新"
                 },
-                self.m.updates.available(),
+                has_update,
             );
         }
         if tools(l.page) {

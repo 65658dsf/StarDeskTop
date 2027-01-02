@@ -30,6 +30,18 @@ struct Picture: View {
     }
 }
 
+private struct UpdateBadge: View {
+    @ObservedObject var updates: Updates
+
+    var body: some View {
+        if updates.available {
+            Text("有更新").font(.system(size: 12, weight: .semibold))
+                .foregroundStyle(.black).padding(.horizontal, 8).padding(.vertical, 3)
+                .background(.mint, in: Capsule())
+        }
+    }
+}
+
 struct MainView: View {
     @ObservedObject var desk: Desk
     @State private var groupName = ""
@@ -101,6 +113,7 @@ struct MainView: View {
                         Label(entry.rawValue, systemImage: entry.symbol)
                         Spacer()
                         if entry == .stars { Text("\(desk.favorites.count)").foregroundStyle(.secondary) }
+                        if entry == .settings { UpdateBadge(updates: desk.updates) }
                     }
                     .font(.system(size: 15, weight: desk.page == entry ? .semibold : .regular))
                     .padding(14).background(.white.opacity(desk.page == entry ? 0.18 : 0), in: RoundedRectangle(cornerRadius: 14))

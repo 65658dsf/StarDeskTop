@@ -1,5 +1,5 @@
-//! Freeze the virtual desktop before showing the overlay. Screen positions in
-//! the editor are DIPs. Only the crop/record boundary converts back to pixels.
+//! Freeze the virtual desktop before showing the overlay. Keep the selection
+//! and annotations in the overlay window's DIPs even as the controls change DPI.
 mod picker;
 mod preview;
 mod toolbar;
@@ -182,7 +182,9 @@ pub(super) struct Snip {
     source: frame::Still,
     frames: Vec<RECT>,
     desktop: RECT,
+    // Relative to the virtual desktop origin, in the active monitor's DIPs.
     work: Rect,
+    ui_scale: f32,
     selection: Option<Rect>,
     gesture: Option<Gesture>,
     marks: Vec<Mark>,
@@ -210,14 +212,11 @@ impl Snip {
             .context("载入桌面画面失败")?;
         let window =
             Window::new(g, "StarDesk 截图与录屏", desktop, false).context("创建截图窗口失败")?;
-        let mut pt = POINT::default();
-        unsafe {
-            GetCursorPos(&mut pt).context("获取选区起点失败")?;
-        }
+        let pt = cursor_position().context("获取选区起点失败")?;
         let mut session = Self::new(window, image, source, desktop, options);
         session.frames = frames;
         session.video = video;
-        session.work = session.workspace(pt);
+        session.set_monitor(pt);
         session.window.mouse = [
             (pt.x - desktop.left) as f32 / session.scale(),
             (pt.y - desktop.top) as f32 / session.scale(),
@@ -235,6 +234,7 @@ impl Snip {
         options: Utilities,
     ) -> Self {
         let work = [0., 0., window.screen.width, window.screen.height];
+        let ui_scale = window.screen.dpi / 96.;
         Self {
             window,
             image,
@@ -242,6 +242,7 @@ impl Snip {
             frames: Vec::new(),
             desktop,
             work,
+            ui_scale,
             selection: None,
             gesture: None,
             marks: vec![],
@@ -255,15 +256,20 @@ impl Snip {
             editor: None,
         }
     }
-    fn workspace(&self, pt: POINT) -> Rect {
-        let (r, _) = monitor(pt);
-        let k = 96. / self.window.screen.dpi;
-        [
-            (r.left - self.desktop.left) as f32 * k,
-            (r.top - self.desktop.top) as f32 * k,
-            (r.right - r.left) as f32 * k,
-            (r.bottom - r.top) as f32 * k,
+    fn set_monitor(&mut self, pt: POINT) {
+        let (r, scale) = monitor(pt);
+        self.ui_scale = scale;
+        self.work = [
+            r.left - self.desktop.left,
+            r.top - self.desktop.top,
+            r.right - r.left,
+            r.bottom - r.top,
         ]
+        .map(|v| v as f32 / scale);
+    }
+    fn ui_coords<const N: usize>(&self, coords: [f32; N]) -> [f32; N] {
+        let ratio = self.scale() / self.ui_scale;
+        coords.map(|v| v * ratio)
     }
     fn scale(&self) -> f32 {
         self.window.screen.dpi / 96.
@@ -283,7 +289,9 @@ impl Snip {
         if self.selection.is_none() {
             self.reset();
         }
-        self.work = self.workspace(self.screen_point(p));
+        // Pin the controls to the release point even if most of a cross-screen
+        // selection lies on another display.
+        self.set_monitor(self.screen_point(p));
         self.window.dirty = true;
     }
     fn crop(&self) -> Result<RECT> {
@@ -445,21 +453,28 @@ impl Snip {
             pt[0].clamp(0., screen.width),
             pt[1].clamp(0., screen.height),
         ];
+        if matches!(name, "pointer" | "down" | "double")
+            && (self.selection.is_none() || self.gesture.is_some())
+            && !inside(self.work, self.ui_coords(p))
+        {
+            self.set_monitor(self.screen_point(p));
+        }
         match name {
             "close" | "display" => return Ok(Outcome::Close),
-            "dismissEditor" if unsafe { GetForegroundWindow() } != screen.hwnd => {
+            "dismissEditor" if unsafe { GetForegroundWindow() } != self.window.screen.hwnd => {
                 return Ok(Outcome::Close)
             }
             "down" | "double" => {
                 self.commit_text(true);
                 let bar = self.toolbar();
-                self.pressed = bar.hit(p);
-                if inside(bar.bounds, p) {
+                let ui_point = self.ui_coords(p);
+                self.pressed = bar.hit(ui_point);
+                if inside(bar.bounds, ui_point) {
                     return Ok(Outcome::Stay);
                 }
                 if let Some((r, edge)) = self
                     .selection
-                    .and_then(|r| grip_at(r, p).map(|edge| (r, edge)))
+                    .and_then(|r| grip_at(self.ui_coords(r), ui_point).map(|edge| (r, edge)))
                 {
                     self.gesture = Some(Gesture::Resize(r, edge));
                 } else if self.selection.is_none_or(|r| !inside(r, p)) || self.video {
@@ -488,15 +503,10 @@ impl Snip {
                     });
                 }
             }
-            "pointer" => {
-                if self.selection.is_none() && self.gesture.is_none() && !inside(self.work, p) {
-                    self.work = self.workspace(self.screen_point(p));
-                }
-                self.drag(p);
-            }
+            "pointer" => self.drag(p),
             "up" => {
                 if let Some(action) = self.pressed.take() {
-                    if self.toolbar().hit(p) == Some(action) {
+                    if self.toolbar().hit(self.ui_coords(p)) == Some(action) {
                         return self.perform(g, owner, action);
                     }
                 } else {
@@ -540,7 +550,7 @@ impl Snip {
         let mouse = self.window.mouse;
         if self.selection.is_none()
             && self.gesture.is_none()
-            && !inside(self.toolbar().bounds, mouse)
+            && !inside(self.toolbar().bounds, self.ui_coords(mouse))
         {
             if key == VK_C && ctrl && !self.video {
                 if let Some(rgb) = self.sample(mouse) {
@@ -578,8 +588,11 @@ impl Snip {
         }
         let bar = self.toolbar();
         let mouse = self.window.mouse;
+        let ui_mouse = self.ui_coords(mouse);
         let selected = self.selection;
-        let scale = self.scale();
+        let scale = self.ui_scale;
+        let size = self.ui_coords([self.window.screen.width, self.window.screen.height]);
+        let work = self.work;
         let video = self.video;
         let image = &self.image;
         let marks = &self.marks;
@@ -588,7 +601,7 @@ impl Snip {
                 self.gesture,
                 Some(Gesture::Select(_) | Gesture::Resize(_, _))
             );
-        let over_bar = !dragging && inside(bar.bounds, mouse);
+        let over_bar = !dragging && inside(bar.bounds, ui_mouse);
         let picking = selected.is_none() && !over_bar && self.pressed.is_none();
         let preview = if picking {
             match self.gesture {
@@ -622,7 +635,7 @@ impl Snip {
             match self.gesture {
                 Some(Gesture::Resize(_, edge)) => edge.cursor(),
                 None if !dragging => selected
-                    .and_then(|r| grip_at(r, mouse))
+                    .and_then(|r| grip_at(self.ui_coords(r), ui_mouse))
                     .and_then(|edge| edge.cursor()),
                 _ => None,
             }
@@ -640,27 +653,30 @@ impl Snip {
                 }
             }
         }
+        let outline = selected.or(preview).map(|r| self.ui_coords(r));
         self.window.dirty = !self.window.screen.frame(g, false, |g, s| {
             g.begin(s);
             Self::paint_image(g, s, image, selected.filter(|_| !video), marks);
-            if let Some(r) = selected.or(preview) {
+            g.set_draw_scale(scale);
+            if let Some(r) = outline {
                 let panels = [avoid, lens.as_ref().map_or(avoid, |l| l.bounds)];
                 preview::outline(
                     g,
-                    s,
+                    size,
+                    work,
                     r,
                     scale,
                     !dragging,
                     if dragging { &[] } else { &panels },
                 );
             } else {
-                g.fill([0., 0., s.width, s.height], 0., 0x060b19, 0.52);
+                g.fill([0., 0., size[0], size[1]], 0., 0x060b19, 0.52);
             }
             if !dragging {
                 if let Some(lens) = lens {
                     lens.paint(g, image);
                 }
-                bar.paint(g, mouse);
+                bar.paint(g, ui_mouse);
                 if selected.is_none() {
                     g.fill(hint, 16., BASE, 0.94);
                     g.text(
@@ -745,6 +761,52 @@ mod tests {
             session.window.dirty = true;
             session.window.screen.wake();
             session.render(&mut gpu).context("绘制截图工具栏失败")?;
+        }
+        let k = session.scale();
+        let point = |x: i32, y: i32| [(x - desktop.left) as f32 / k, (y - desktop.top) as f32 / k];
+        let displays = crate::display::displays();
+        for (i, display) in displays.iter().enumerate() {
+            let a = display.bounds;
+            let b = displays[(i + 1) % displays.len()].bounds;
+            let from = point(
+                a.left + (a.right - a.left) / 3,
+                a.top + (a.bottom - a.top) / 3,
+            );
+            let to = point(
+                b.right - (b.right - b.left) / 3,
+                b.bottom - (b.bottom - b.top) / 3,
+            );
+            session.event(&mut gpu, owner, "pointer", from)?;
+            let (work, dpi) = monitor(session.screen_point(from));
+            assert_eq!(session.ui_scale, dpi);
+            let on_screen = |rect, scale, work: RECT| {
+                let r = pixels(rect, scale);
+                assert!(r.left + desktop.left >= work.left && r.right + desktop.left <= work.right);
+                assert!(r.top + desktop.top >= work.top && r.bottom + desktop.top <= work.bottom);
+            };
+            let bar = session.toolbar().bounds;
+            on_screen(bar, dpi, work);
+            on_screen(session.lens(from, bar).unwrap().bounds, dpi, work);
+            // A fast drag can end on the next monitor without a move message.
+            session.event(&mut gpu, owner, "down", from)?;
+            session.event(&mut gpu, owner, "up", to)?;
+            let (work, dpi) = monitor(session.screen_point(to));
+            let bar = session.toolbar().bounds;
+            on_screen(bar, dpi, work);
+            session.event(&mut gpu, owner, "pointer", from)?;
+            assert_eq!(session.ui_scale, dpi);
+            assert_eq!(session.toolbar().bounds, bar);
+            assert_eq!(session.crop()?, pixels(between(from, to), k));
+            session.window.screen.wake();
+            session.render(&mut gpu)?;
+            // Click the video mode button on the pinned bar in window coordinates.
+            let video = [(bar[0] + 110.) * dpi / k, (bar[1] + 24.) * dpi / k];
+            for name in ["down", "up"] {
+                session.event(&mut gpu, owner, name, video)?;
+            }
+            assert!(session.video);
+            session.set_mode(false);
+            session.reset();
         }
         session.perform(&mut gpu, owner, Action::Full)?;
         let selected = session.crop()?;

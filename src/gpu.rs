@@ -844,6 +844,11 @@ impl Gpu {
             self.dc.BeginDraw();
         }
     }
+    /// Use another monitor's DPI for the remainder of this draw. The next
+    /// begin() restores the scale of its own render target.
+    pub fn set_draw_scale(&self, scale: f32) {
+        unsafe { self.dc.SetDpi(96. * scale, 96. * scale) }
+    }
     pub fn blend(&self, frame: &Snapshot, area: Rect, opacity: f32) {
         self.clip(area);
         unsafe {
